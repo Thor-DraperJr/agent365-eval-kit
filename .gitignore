@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.pem
 *.key
+.a365-certs/
 .env
 *evidence*.json
 *report*.json

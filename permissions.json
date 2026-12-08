@@ -1,4 +1,5 @@
 {
+  "microsoft_graph_resource": "00000003-0000-0000-c000-000000000000",
   "core_active_roles": [
     "AgentIdentity.ReadWrite.All",
     "AgentIdentityBlueprint.ReadWrite.All",
@@ -16,5 +17,9 @@
     "InformationProtectionPolicy.Read.All",
     "AuditLogsQuery.Read.All",
     "eDiscovery.Read.All"
+  ],
+  "agent365_observability_resource": "9b975845-388f-4429-889e-eab1ef63949c",
+  "agent365_observability_roles": [
+    "Agent365.Observability.OtelWrite"
   ]
 }

@@ -4,7 +4,9 @@ import argparse
 import json
 import os
 import requests
-from graph_auth import get_graph_token
+from graph_auth import get_graph_token, load_dotenv
+
+OBSERVABILITY_SCOPE = "9b975845-388f-4429-889e-eab1ef63949c/.default"
 
 
 def call(method: str, url: str, headers: dict, body: dict | None = None) -> dict:
@@ -21,6 +23,7 @@ def main() -> None:
     parser.add_argument("--out", default="a365-eval-report.json", help="Path to write JSON evidence report")
     args = parser.parse_args()
 
+    load_dotenv()
     token = get_graph_token()
     h = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json"}
 
@@ -37,6 +40,23 @@ def main() -> None:
         "UC-20_ediscoveryCases": call("GET", "https://graph.microsoft.com/v1.0/security/cases/ediscoveryCases?$select=id,displayName,status", h),
     }
 
+    # Read-only UC-11 eligibility check against Agent 365 Observability Service
+    tenant_id = os.environ.get("A365_TENANT_ID")
+    if tenant_id and not os.environ.get("A365_SKIP_OTEL"):
+        try:
+            otel_token = get_graph_token(OBSERVABILITY_SCOPE)
+            report["UC-11_otelEligibility"] = call(
+                "GET",
+                f"https://agent365.svc.cloud.microsoft/observabilityService/tenants/{tenant_id}/eligibility?api-version=1",
+                {"Authorization": f"Bearer {otel_token}", "Accept": "application/json"},
+            )
+        except Exception as exc:
+            report["UC-11_otelEligibility"] = {
+                "status": 0,
+                "url": f"https://agent365.svc.cloud.microsoft/observabilityService/tenants/{tenant_id}/eligibility?api-version=1",
+                "body": f"Token or network error (grant Agent365.Observability.OtelWrite or run bootstrap_app.py): {exc}",
+            }
+
     otel_url = os.environ.get("A365_OTEL_STATS_URL")
     if otel_url:
         report["UC-11_otelForwarder"] = call("GET", otel_url, {"Accept": "application/json"})
@@ -47,6 +67,7 @@ def main() -> None:
     for k, v in report.items():
         print(f"{k:28s} -> HTTP {v['status']}")
     print(f"Saved full evidence bundle to {args.out}")
+    print("Tip: Run 'python3 otel_probe.py' to send a synthetic OTLP span and inspect flashpoint/sentinel/esp sink routing.")
 
 
 if __name__ == "__main__":

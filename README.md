@@ -1,35 +1,78 @@
 # Microsoft Agent 365 Programmatic Evaluation Kit
 
-Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell/WSL) or CI runner** that has Python 3.10+ and outbound HTTPS access to `login.microsoftonline.com` and `graph.microsoft.com`. You do not need Azure Cloud Shell or an interactive browser session.
+Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell/WSL) or CI runner** that has Python 3.10+ and outbound HTTPS access to `login.microsoftonline.com`, `graph.microsoft.com`, and `agent365.svc.cloud.microsoft`. You do not need Azure Cloud Shell or an interactive browser session for the evaluation runs.
 
 ## Repository layout
 
-1. **`eval_a365.py`** — Read-only programmatic evaluation across Microsoft Graph, Defender Advanced Hunting, Intune, Entra Global Secure Access, and optional local OpenTelemetry forwarder stats (`--out evidence.json`).
-2. **`bulk_assign_owners.py`** — Forensic audit + bulk assignment for ownerless and sponsorless `microsoft.graph.agentIdentity` records. Classifies origin (Copilot Studio, Security Copilot, Azure AI Foundry, or Custom Blueprint), runs in dry-run mode by default, and supports `--apply`, `--owners-only`, and `--sponsors-only`.
-3. **`graph_auth.py`** — Certificate-backed RS256 client-assertion helper for app-only Microsoft Graph tokens (`x5t` SHA-1 thumbprint, zero client secrets).
-4. **`permissions.json`** — Least-privilege Microsoft Graph application permission matrix split into core active roles vs. five optional read-only roles for `alerts_v2`, `incidents`, `sensitivityLabels`, `auditLog/queries`, and `ediscoveryCases`.
+1. **`bootstrap_app.py`** - One-command single-tenant Entra ID app setup. Generates a local X.509 certificate/keypair, creates a single-tenant app registration in your own directory, attaches the exact Microsoft Graph and Agent 365 Observability application roles from `permissions.json`, triggers admin consent, and writes `.env`.
+2. **`eval_a365.py`** - Read-only programmatic evaluation across Microsoft Graph, Defender Advanced Hunting, Intune, Entra Global Secure Access, and Agent 365 Observability eligibility (`--out evidence.json`).
+3. **`otel_probe.py`** - Dedicated `UC-11` OpenTelemetry evaluation utility. Checks tenant observability eligibility, sends one spec-compliant OTLP/HTTP+JSON `invoke_agent` span, and interprets per-sink routing (`flashpoint`, `sentinel`, `esp`).
+4. **`bulk_assign_owners.py`** - Forensic audit and bulk assignment for ownerless and sponsorless `microsoft.graph.agentIdentity` records. Classifies origin (Copilot Studio, Security Copilot, Azure AI Foundry, or Custom Blueprint), runs in dry-run mode by default, and supports `--apply`, `--owners-only`, and `--sponsors-only`.
+5. **`graph_auth.py`** - Certificate-backed RS256 client-assertion helper (`x5t` SHA-1 thumbprint, zero client secrets) with automatic `.env` loading.
+6. **`permissions.json`** - Least-privilege application permission matrix split into core active Graph roles, five optional read-only Graph roles, and `Agent365.Observability.OtelWrite`.
 
-## Quick start
+## Quick start (one-command Entra setup)
 
 ```bash
 pip install -r requirements.txt
 
-export A365_TENANT_ID="<your-tenant-guid>"
-export A365_CLIENT_ID="<your-app-client-guid>"
-export A365_CERT_PATH="/path/to/app-cert.pem"
-export A365_KEY_PATH="/path/to/app-key.pem"
-# Optional for UC-11 local OTLP forwarder stats:
-export A365_OTEL_STATS_URL="http://127.0.0.1:4319/stats"
+# 1. Sign in to Azure CLI as a Global Admin or Cloud Application Admin
+az login --tenant "<your-tenant-guid>"
 
-# 1. Run full read-only evaluation
+# 2. Preview permissions (optional dry-run)
+python3 bootstrap_app.py --full --dry-run
+
+# 3. Create single-tenant cert-backed app, request roles, consent, and write .env
+python3 bootstrap_app.py --full
+
+# 4. Run full read-only evaluation (automatically loads .env)
 python3 eval_a365.py --out evidence.json
 
-# 2. Audit ownerless & sponsorless agents (dry-run)
+# 5. Audit ownerless and sponsorless agents (dry-run)
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>"
 
-# 3. Bulk-assign owners and sponsors (writes changes + 3s replication wait)
+# 6. Bulk-assign owners and sponsors (writes changes + 10s replication wait)
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
 ```
+
+If your tenant blocks CLI admin consent via PIM or Conditional Access, pass `--browser-consent` (or use the tenant-scoped consent URL printed by `bootstrap_app.py`) so an admin can approve the requested permissions in one click.
+
+## OpenTelemetry setup and UC-11 evaluation
+
+Agent 365 does not auto-collect traces from custom or code-first agents unless you instrument them with OpenTelemetry. Treat OTel setup and `UC-11` as a dedicated evaluation category:
+
+### 1. Choose your OTel instrumentation path
+
+1. **Path A (Microsoft Agent 365 Observability SDK)**: For agents adopting the Microsoft SDK, install `microsoft-agents-a365-observability-core` (Python) or the matching .NET/Node package so your agent emits `gen_ai.*` spans directly to Agent 365.
+2. **Path B (Standard OpenTelemetry SDK or Collector, framework-agnostic)**: For LangGraph, CrewAI, Hermes Agent, or custom runtimes, install the standard OTLP/HTTP exporter and point it at the Agent 365 S2S OTLP endpoint:
+   - Python: `pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http`
+   - Node.js / TypeScript: `npm install @opentelemetry/exporter-trace-otlp-http`
+   - .NET: `dotnet add package OpenTelemetry.Exporter.OpenTelemetryProtocol`
+   - Endpoint: `https://agent365.svc.cloud.microsoft/observabilityService/tenants/{tenantId}/otlp/agents/{agentId}/traces?api-version=1`
+   - Auth header: `Authorization: Bearer <token>` minted for scope `9b975845-388f-4429-889e-eab1ef63949c/.default` (standard app requires `Agent365.Observability.OtelWrite`; registered Agent Identities use 2-leg FMI token exchange).
+
+### 2. Run the standalone UC-11 OTel probe
+
+```bash
+# Check tenant eligibility + send one synthetic invoke_agent OTLP span
+python3 otel_probe.py --out uc11-otel-evidence.json
+
+# Or check eligibility only (zero spans sent)
+python3 otel_probe.py --eligibility-only
+```
+
+### 3. How to interpret UC-11 results
+
+1. **Eligibility `HTTP 200 {"enabled": true}`**: The tenant meets Agent 365 observability licensing prerequisites and is ready to ingest spans.
+2. **Eligibility `HTTP 200 {"enabled": false}`**: Licensing prerequisite is missing. Assign at least one Microsoft 365 E7 or Agent 365 user license in the tenant before testing span ingestion.
+3. **Traces `HTTP 200` is not enough by itself**: Agent 365 can return `HTTP 200` with `partialSuccess.rejectedSpans: 0` even when whole-request routing rejects every span. Always inspect `results[].sinks`:
+   - `flashpoint: sent` -> accepted by Microsoft Defender.
+   - `sentinel: sent` -> accepted by Microsoft Sentinel.
+   - `esp: sent` -> accepted by Microsoft Purview / ESP.
+   - `status: "rejected"` with `reason: "tenant_not_licensed"` -> tenant lacks the required E7/Agent 365 user license.
+   - `status: "not_routed"` -> that specific sink is not enabled or selected for the span type (check the `reason` field).
+4. **`HTTP 403 Forbidden` / `insufficient_scope`**: Grant and admin-consent `Agent365.Observability.OtelWrite` on `9b975845-388f-4429-889e-eab1ef63949c` (or confirm your Agent Identity is registered in Agent 365 and `{agentId}` matches the token `appid`/`azp` claim).
+5. **Confirm landing in portal**: After seeing `status: "sent"`, verify the trace appears in Microsoft Defender (`Assets > AI agents`). If you also run a persistent local OTel forwarder, set `A365_OTEL_STATS_URL="http://127.0.0.1:4319/stats"` so `eval_a365.py` captures cumulative forwarder counts.
 
 ## Companion guide
 

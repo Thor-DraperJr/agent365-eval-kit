@@ -1,19 +1,39 @@
-"""Certificate-backed app-only Microsoft Graph token helper."""
+"""Certificate-backed app-only Microsoft Entra token helper."""
 import base64
 import os
 import time
 import uuid
+from pathlib import Path
 import jwt
 import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
 
+def load_dotenv(env_path: Path | None = None) -> None:
+    """Load key=value pairs from .env without overriding existing environment variables."""
+    candidates = [env_path] if env_path else [Path.cwd() / ".env", Path(__file__).resolve().parent / ".env"]
+    for path in candidates:
+        if not path or not path.is_file():
+            continue
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+        return
+
+
 def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
+    load_dotenv()
     tenant_id = os.environ["A365_TENANT_ID"]
     client_id = os.environ["A365_CLIENT_ID"]
-    cert_pem = open(os.environ["A365_CERT_PATH"], "rb").read()
-    key_pem = open(os.environ["A365_KEY_PATH"], "rb").read()
+    cert_pem = Path(os.environ["A365_CERT_PATH"]).read_bytes()
+    key_pem = Path(os.environ["A365_KEY_PATH"]).read_bytes()
 
     cert = x509.load_pem_x509_certificate(cert_pem)
     x5t = base64.urlsafe_b64encode(cert.fingerprint(hashes.SHA1())).rstrip(b"=").decode()
