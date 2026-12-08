@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit ownerless/sponsorless Agent Identities and bulk-assign a target Entra user."""
+"""Audit ownerless/sponsorless Entra Agent Identities, classify origin, and bulk-assign a target Entra user."""
 import argparse
 import time
 import requests
@@ -8,17 +8,40 @@ from graph_auth import get_graph_token
 BASE = "https://graph.microsoft.com/beta"
 
 
+def classify_origin(display_name: str, bp_name: str) -> str:
+    dn = display_name.lower()
+    bp = (bp_name or "").lower()
+    if "copilot studio" in dn:
+        return "Microsoft Copilot Studio (first-party blueprint)"
+    if "securitycopilot" in dn or "security copilot" in dn:
+        return "Microsoft Security Copilot (first-party blueprint)"
+    if "foundry" in dn or "ai-project" in dn or "foundry" in bp:
+        return "Azure AI Foundry project"
+    return f"Custom blueprint ({bp_name})"
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Find and bulk-assign owners/sponsors for Entra Agent Identities.")
+    parser = argparse.ArgumentParser(description="Audit and bulk-assign owners/sponsors for Entra Agent Identities.")
     parser.add_argument("--target-user-id", required=True, help="Entra User Object ID to assign")
     parser.add_argument("--apply", action="store_true", help="Write changes (default is dry-run)")
+    parser.add_argument("--owners-only", action="store_true", help="Only backfill missing /owners")
+    parser.add_argument("--sponsors-only", action="store_true", help="Only backfill missing /sponsors")
     args = parser.parse_args()
 
     token = get_graph_token()
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"}
 
+    bps = {
+        b["appId"]: b["displayName"]
+        for b in requests.get(
+            f"{BASE}/applications/microsoft.graph.agentIdentityBlueprint?$select=id,appId,displayName",
+            headers=headers,
+            timeout=20,
+        ).json().get("value", [])
+    }
+
     agents = requests.get(
-        f"{BASE}/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled",
+        f"{BASE}/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime,agentIdentityBlueprintId",
         headers=headers,
         timeout=20,
     ).json().get("value", [])
@@ -26,8 +49,11 @@ def main() -> None:
     missing_owner, missing_sponsor = [], []
     for a in agents:
         aid = a["id"]
-        owners = requests.get(f"{BASE}/servicePrincipals/{aid}/owners?$select=id", headers=headers, timeout=20).json().get("value", [])
-        sponsors = requests.get(f"{BASE}/servicePrincipals/{aid}/sponsors?$select=id", headers=headers, timeout=20).json().get("value", [])
+        owners = requests.get(f"{BASE}/servicePrincipals/{aid}/owners?$select=id,userPrincipalName,displayName", headers=headers, timeout=20).json().get("value", [])
+        sponsors = requests.get(f"{BASE}/servicePrincipals/{aid}/sponsors?$select=id,userPrincipalName,displayName", headers=headers, timeout=20).json().get("value", [])
+        bp_name = bps.get(a.get("agentIdentityBlueprintId"), a.get("agentIdentityBlueprintId") or "unknown")
+        origin = classify_origin(a["displayName"], bp_name)
+        a["_origin"] = origin
         if not owners:
             missing_owner.append(a)
         if not sponsors:
@@ -35,27 +61,31 @@ def main() -> None:
 
     print(f"Total agents: {len(agents)} | Missing owner: {len(missing_owner)} | Missing sponsor: {len(missing_sponsor)}")
 
-    for a in missing_owner:
-        print(f"[OWNER]   {a['displayName']} ({a['id']}) -> {args.target_user_id}")
-        if args.apply:
-            r = requests.post(
-                f"{BASE}/servicePrincipals/{a['id']}/owners/$ref",
-                headers=headers,
-                json={"@odata.id": f"https://graph.microsoft.com/v1.0/directoryObjects/{args.target_user_id}"},
-                timeout=20,
-            )
-            r.raise_for_status()
+    if not args.sponsors_only:
+        for a in missing_owner:
+            print(f"[MISSING OWNER]   {a['displayName']} | origin={a['_origin']} | id={a['id']}")
+            if args.apply:
+                r = requests.post(
+                    f"{BASE}/servicePrincipals/{a['id']}/owners/$ref",
+                    headers=headers,
+                    json={"@odata.id": f"https://graph.microsoft.com/v1.0/directoryObjects/{args.target_user_id}"},
+                    timeout=20,
+                )
+                r.raise_for_status()
+                print(f"  -> POST /owners/$ref HTTP {r.status_code}")
 
-    for a in missing_sponsor:
-        print(f"[SPONSOR] {a['displayName']} ({a['id']}) -> {args.target_user_id}")
-        if args.apply:
-            r = requests.post(
-                f"{BASE}/servicePrincipals/{a['id']}/microsoft.graph.agentIdentity/sponsors/$ref",
-                headers=headers,
-                json={"@odata.id": f"https://graph.microsoft.com/v1.0/users/{args.target_user_id}"},
-                timeout=20,
-            )
-            r.raise_for_status()
+    if not args.owners_only:
+        for a in missing_sponsor:
+            print(f"[MISSING SPONSOR] {a['displayName']} | origin={a['_origin']} | id={a['id']}")
+            if args.apply:
+                r = requests.post(
+                    f"{BASE}/servicePrincipals/{a['id']}/microsoft.graph.agentIdentity/sponsors/$ref",
+                    headers=headers,
+                    json={"@odata.id": f"https://graph.microsoft.com/v1.0/users/{args.target_user_id}"},
+                    timeout=20,
+                )
+                r.raise_for_status()
+                print(f"  -> POST /sponsors/$ref HTTP {r.status_code}")
 
     if args.apply:
         print("Waiting 3s for Entra directory replication...")

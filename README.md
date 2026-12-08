@@ -1,45 +1,36 @@
 # Microsoft Agent 365 Programmatic Evaluation Kit
 
-Evaluate Microsoft Agent 365 in a live Microsoft 365 E7 / Agent 365 tenant directly through Microsoft Graph, Defender Advanced Hunting, Intune, Entra Global Secure Access, and OpenTelemetry.
+Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell/WSL) or CI runner** that has Python 3.10+ and outbound HTTPS access to `login.microsoftonline.com` and `graph.microsoft.com`. You do not need Azure Cloud Shell or an interactive browser session.
 
-## What this repo does
+## Repository layout
 
-1. **`eval_a365.py`**: Runs read-only programmatic checks across Microsoft Agent 365 governance use cases (`UC-01` through `UC-20` where public APIs exist) and prints each `REQ` / `RESP` receipt plus a JSON evidence bundle.
-2. **`bulk_assign_owners.py`**: Counts every `microsoft.graph.agentIdentity` missing an Entra `/owners` or `/sponsors` entry and bulk-assigns a target user (dry-run by default; pass `--apply` to write changes).
-3. **`permissions.json`**: Least-privilege Microsoft Graph application permission manifest separating core checks from the 5 extra read-only roles needed for `alerts_v2`, `incidents`, `sensitivityLabels`, `auditLog/queries`, and `ediscoveryCases`.
+1. **`eval_a365.py`** — Read-only programmatic evaluation across Microsoft Graph, Defender Advanced Hunting, Intune, Entra Global Secure Access, and optional local OpenTelemetry forwarder stats (`--out evidence.json`).
+2. **`bulk_assign_owners.py`** — Forensic audit + bulk assignment for ownerless and sponsorless `microsoft.graph.agentIdentity` records. Classifies origin (Copilot Studio, Security Copilot, Azure AI Foundry, or Custom Blueprint), runs in dry-run mode by default, and supports `--apply`, `--owners-only`, and `--sponsors-only`.
+3. **`graph_auth.py`** — Certificate-backed RS256 client-assertion helper for app-only Microsoft Graph tokens (`x5t` SHA-1 thumbprint, zero client secrets).
+4. **`permissions.json`** — Least-privilege Microsoft Graph application permission matrix split into core active roles vs. five optional read-only roles for `alerts_v2`, `incidents`, `sensitivityLabels`, `auditLog/queries`, and `ediscoveryCases`.
 
-## Prerequisites
-
-1. Python 3.10+ (`pip install -r requirements.txt`).
-2. One certificate-backed Entra ID app registration with admin-consented application permissions from `permissions.json`.
-3. At least one user in the tenant licensed for Microsoft 365 E7 or Agent 365 (required for `UC-11` OTLP telemetry ingestion).
-
-## Configuration
-
-Export environment variables (never commit credentials or private keys):
+## Quick start
 
 ```bash
+pip install -r requirements.txt
+
 export A365_TENANT_ID="<your-tenant-guid>"
 export A365_CLIENT_ID="<your-app-client-guid>"
 export A365_CERT_PATH="/path/to/app-cert.pem"
 export A365_KEY_PATH="/path/to/app-key.pem"
 # Optional for UC-11 local OTLP forwarder stats:
 export A365_OTEL_STATS_URL="http://127.0.0.1:4319/stats"
-```
 
-## Quick start
-
-```bash
-# 1. Run full read-only evaluation & save evidence JSON
+# 1. Run full read-only evaluation
 python3 eval_a365.py --out evidence.json
 
-# 2. Dry-run ownerless/sponsorless audit
+# 2. Audit ownerless & sponsorless agents (dry-run)
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>"
 
-# 3. Apply bulk owner & sponsor assignment (waits 3s for Entra replication)
+# 3. Bulk-assign owners and sponsors (writes changes + 3s replication wait)
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
 ```
 
-## Companion article
+## Companion guide
 
 Full `UC-01` through `UC-20` request/response walkthrough: https://thordraperjr.com/tech/proving-agent-365-use-cases-programmatically/
