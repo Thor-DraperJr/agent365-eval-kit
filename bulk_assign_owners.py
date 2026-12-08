@@ -88,8 +88,8 @@ def main() -> None:
                 print(f"  -> POST /sponsors/$ref HTTP {r.status_code}")
 
     if args.apply:
-        print("Waiting 3s for Entra directory replication...")
-        time.sleep(3)
+        print("Waiting 10s for Entra directory replication...")
+        time.sleep(10)
         print("Done. Re-run without --apply to verify 0 remaining gaps.")
 
 
