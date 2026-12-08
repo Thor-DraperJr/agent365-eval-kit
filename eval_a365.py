@@ -68,7 +68,10 @@ def main() -> None:
         json.dump(report, f, indent=2)
 
     for k, v in report.items():
-        print(f"{k:28s} -> HTTP {v['status']}")
+        note = ""
+        if k == "UC-20_ediscoveryCases" and v["status"] == 401:
+            note = "  (Purview data-plane registration required: see README)"
+        print(f"{k:28s} -> HTTP {v['status']}{note}")
     print(f"Saved full evidence bundle to {args.out}")
     print("Tip: Run 'python3 otel_probe.py' to send a synthetic OTLP span and inspect flashpoint/sentinel/esp sink routing.")
 

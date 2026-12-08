@@ -4,6 +4,7 @@
     "AgentIdentity.ReadWrite.All",
     "AgentIdentityBlueprint.ReadWrite.All",
     "AgentInstance.ReadWrite.All",
+    "Policy.Read.All",
     "Policy.ReadWrite.ConditionalAccess",
     "AuditLog.Read.All",
     "ThreatHunting.Read.All",

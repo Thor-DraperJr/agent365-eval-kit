@@ -8,6 +8,19 @@ from graph_auth import get_graph_token
 BASE = "https://graph.microsoft.com/beta"
 
 
+def graph_get_all(url: str, headers: dict) -> list[dict]:
+    items: list[dict] = []
+    next_url: str | None = url
+    while next_url:
+        r = requests.get(next_url, headers=headers, timeout=20)
+        if not r.ok:
+            raise RuntimeError(f"Graph GET failed (HTTP {r.status_code}) for {next_url}: {r.text[:400]}")
+        data = r.json()
+        items.extend(data.get("value", []))
+        next_url = data.get("@odata.nextLink")
+    return items
+
+
 def classify_origin(display_name: str, bp_name: str) -> str:
     dn = display_name.lower()
     bp = (bp_name or "").lower()
@@ -33,24 +46,22 @@ def main() -> None:
 
     bps = {
         b["appId"]: b["displayName"]
-        for b in requests.get(
+        for b in graph_get_all(
             f"{BASE}/applications/microsoft.graph.agentIdentityBlueprint?$select=id,appId,displayName",
-            headers=headers,
-            timeout=20,
-        ).json().get("value", [])
+            headers,
+        )
     }
 
-    agents = requests.get(
+    agents = graph_get_all(
         f"{BASE}/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime,agentIdentityBlueprintId",
-        headers=headers,
-        timeout=20,
-    ).json().get("value", [])
+        headers,
+    )
 
     missing_owner, missing_sponsor = [], []
     for a in agents:
         aid = a["id"]
-        owners = requests.get(f"{BASE}/servicePrincipals/{aid}/owners?$select=id,userPrincipalName,displayName", headers=headers, timeout=20).json().get("value", [])
-        sponsors = requests.get(f"{BASE}/servicePrincipals/{aid}/sponsors?$select=id,userPrincipalName,displayName", headers=headers, timeout=20).json().get("value", [])
+        owners = graph_get_all(f"{BASE}/servicePrincipals/{aid}/owners?$select=id,userPrincipalName,displayName", headers)
+        sponsors = graph_get_all(f"{BASE}/servicePrincipals/{aid}/sponsors?$select=id,userPrincipalName,displayName", headers)
         bp_name = bps.get(a.get("agentIdentityBlueprintId"), a.get("agentIdentityBlueprintId") or "unknown")
         origin = classify_origin(a["displayName"], bp_name)
         a["_origin"] = origin

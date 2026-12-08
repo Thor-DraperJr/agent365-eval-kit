@@ -9,6 +9,8 @@ import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
+REQUIRED_ENV_VARS = ("A365_TENANT_ID", "A365_CLIENT_ID", "A365_CERT_PATH", "A365_KEY_PATH")
+
 
 def load_dotenv(env_path: Path | None = None) -> None:
     """Load key=value pairs from .env without overriding existing environment variables."""
@@ -30,6 +32,13 @@ def load_dotenv(env_path: Path | None = None) -> None:
 
 def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
     load_dotenv()
+    missing = [k for k in REQUIRED_ENV_VARS if not os.environ.get(k)]
+    if missing:
+        raise RuntimeError(
+            f"Missing required environment variable(s): {', '.join(missing)}. "
+            "Run 'python3 bootstrap_app.py --full' to generate .env, or export them manually."
+        )
+
     tenant_id = os.environ["A365_TENANT_ID"]
     client_id = os.environ["A365_CLIENT_ID"]
     cert_pem = Path(os.environ["A365_CERT_PATH"]).read_bytes()
@@ -45,7 +54,7 @@ def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
             "iss": client_id,
             "sub": client_id,
             "jti": str(uuid.uuid4()),
-            "nbf": now,
+            "nbf": now - 30,
             "exp": now + 300,
         },
         key_pem,
@@ -63,5 +72,10 @@ def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
         },
         timeout=20,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        try:
+            detail = resp.json().get("error_description") or resp.text[:400]
+        except Exception:
+            detail = resp.text[:400]
+        raise RuntimeError(f"Entra token request failed (HTTP {resp.status_code}) for scope '{scope}': {detail}")
     return resp.json()["access_token"]
