@@ -14,7 +14,7 @@
   "additional_readonly_roles_for_full_rest_parity": [
     "SecurityAlert.Read.All",
     "SecurityIncident.Read.All",
-    "InformationProtectionPolicy.Read.All",
+    "SensitivityLabels.Read.All",
     "AuditLogsQuery.Read.All",
     "eDiscovery.Read.All"
   ],

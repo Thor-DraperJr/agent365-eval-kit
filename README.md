@@ -41,15 +41,30 @@ If your tenant blocks CLI admin consent via PIM or Conditional Access, pass `--b
 
 Agent 365 does not auto-collect traces from custom or code-first agents unless you instrument them with OpenTelemetry. Treat OTel setup and `UC-11` as a dedicated evaluation category:
 
-### 1. Choose your OTel instrumentation path
+### 1. Install and configure Agent 365 Observability Core (prescriptive path)
 
-1. **Path A (Microsoft Agent 365 Observability SDK)**: For agents adopting the Microsoft SDK, install `microsoft-agents-a365-observability-core` (Python) or the matching .NET/Node package so your agent emits `gen_ai.*` spans directly to Agent 365.
-2. **Path B (Standard OpenTelemetry SDK or Collector, framework-agnostic)**: For LangGraph, CrewAI, Hermes Agent, or custom runtimes, install the standard OTLP/HTTP exporter and point it at the Agent 365 S2S OTLP endpoint:
-   - Python: `pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http`
-   - Node.js / TypeScript: `npm install @opentelemetry/exporter-trace-otlp-http`
-   - .NET: `dotnet add package OpenTelemetry.Exporter.OpenTelemetryProtocol`
-   - Endpoint: `https://agent365.svc.cloud.microsoft/observabilityService/tenants/{tenantId}/otlp/agents/{agentId}/traces?api-version=1`
-   - Auth header: `Authorization: Bearer <token>` minted for scope `9b975845-388f-4429-889e-eab1ef63949c/.default` (standard app requires `Agent365.Observability.OtelWrite`; registered Agent Identities use 2-leg FMI token exchange).
+Install the Agent 365 Observability core and runtime packages, enable the exporter flag (without `ENABLE_A365_OBSERVABILITY_EXPORTER=true`, traces fall back to console output), and register `configure()` with your token resolver:
+
+```bash
+pip install microsoft-agents-a365-observability-core microsoft-agents-a365-runtime
+export ENABLE_A365_OBSERVABILITY_EXPORTER=true
+```
+
+```python
+from microsoft_agents_a365.observability.core import configure
+from graph_auth import get_graph_token
+
+def token_resolver(agent_id: str, tenant_id: str) -> str | None:
+    return get_graph_token("9b975845-388f-4429-889e-eab1ef63949c/.default")
+
+configure(
+    service_name="my-agent-service",
+    service_namespace="ai.agents",
+    token_resolver=token_resolver,
+)
+```
+
+**Alternative (existing OpenTelemetry environments)**: If your environment already standardizes on raw OpenTelemetry without the Agent 365 SDK, Path B works by pointing a standard OTLP/HTTP exporter (`opentelemetry-exporter-otlp-proto-http`, `@opentelemetry/exporter-trace-otlp-http`, or an OTel Collector) at `https://agent365.svc.cloud.microsoft/observabilityService/tenants/{tenantId}/otlp/agents/{agentId}/traces?api-version=1` with `Authorization: Bearer <token>` for scope `9b975845-388f-4429-889e-eab1ef63949c/.default`.
 
 ### 2. Run the standalone UC-11 OTel probe
 
