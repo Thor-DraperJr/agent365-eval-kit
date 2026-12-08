@@ -1,0 +1,20 @@
+{
+  "core_active_roles": [
+    "AgentIdentity.ReadWrite.All",
+    "AgentIdentityBlueprint.ReadWrite.All",
+    "AgentInstance.ReadWrite.All",
+    "Policy.ReadWrite.ConditionalAccess",
+    "AuditLog.Read.All",
+    "ThreatHunting.Read.All",
+    "DeviceManagementManagedDevices.Read.All",
+    "NetworkAccess.ReadWrite.All",
+    "EntitlementManagement.Read.All"
+  ],
+  "additional_readonly_roles_for_full_rest_parity": [
+    "SecurityAlert.Read.All",
+    "SecurityIncident.Read.All",
+    "InformationProtectionPolicy.Read.All",
+    "AuditLogsQuery.Read.All",
+    "eDiscovery.Read.All"
+  ]
+}
