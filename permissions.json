@@ -1,23 +1,27 @@
 {
   "microsoft_graph_resource": "00000003-0000-0000-c000-000000000000",
-  "core_active_roles": [
-    "AgentIdentity.ReadWrite.All",
-    "AgentIdentityBlueprint.ReadWrite.All",
-    "AgentInstance.ReadWrite.All",
+  "readonly_eval_roles": [
+    "AgentIdentity.Read.All",
+    "AgentIdentityBlueprint.Read.All",
+    "AgentInstance.Read.All",
     "Policy.Read.All",
-    "Policy.ReadWrite.ConditionalAccess",
     "AuditLog.Read.All",
     "ThreatHunting.Read.All",
     "DeviceManagementManagedDevices.Read.All",
-    "NetworkAccess.ReadWrite.All",
-    "EntitlementManagement.Read.All"
-  ],
-  "additional_readonly_roles_for_full_rest_parity": [
+    "NetworkAccess.Read.All",
+    "EntitlementManagement.Read.All",
     "SecurityAlert.Read.All",
     "SecurityIncident.Read.All",
     "SensitivityLabels.Read.All",
     "AuditLogsQuery.Read.All",
     "eDiscovery.Read.All"
+  ],
+  "optional_write_roles": [
+    "AgentIdentity.ReadWrite.All",
+    "AgentIdentityBlueprint.ReadWrite.All",
+    "AgentInstance.ReadWrite.All",
+    "Policy.ReadWrite.ConditionalAccess",
+    "NetworkAccess.ReadWrite.All"
   ],
   "agent365_observability_resource": "9b975845-388f-4429-889e-eab1ef63949c",
   "agent365_observability_roles": [

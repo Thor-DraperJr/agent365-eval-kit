@@ -183,7 +183,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Bootstrap a single-tenant certificate-backed Entra app for Agent 365 evaluation.")
     parser.add_argument("--display-name", default="Agent365-Eval-Kit", help="Entra application display name")
     parser.add_argument("--tenant-id", help="Override target Entra tenant GUID (defaults to active az login tenant)")
-    parser.add_argument("--full", action="store_true", help="Include the 5 optional read-only Graph roles for full REST parity")
+    parser.add_argument("--with-write", action="store_true", help="Also request ReadWrite Graph roles (only needed for bulk_assign_owners.py --apply or policy writes)")
+    parser.add_argument("--full", action="store_true", help="Deprecated alias (all 14 read-only Graph roles are now included by default)")
     parser.add_argument("--no-otel", action="store_true", help="Skip requesting Agent365.Observability.OtelWrite")
     parser.add_argument("--cert-dir", default=".a365-certs", help="Directory to store generated X.509 certificate and private key")
     parser.add_argument("--cert-days", type=int, default=365, help="Self-signed certificate validity in days")
@@ -230,9 +231,11 @@ def main() -> None:
     repo_dir = Path(__file__).resolve().parent
     perms = json.loads((repo_dir / "permissions.json").read_text(encoding="utf-8"))
     graph_resource = perms["microsoft_graph_resource"]
-    graph_roles = list(perms["core_active_roles"])
-    if args.full:
-        graph_roles.extend(perms["additional_readonly_roles_for_full_rest_parity"])
+    graph_roles = list(perms["readonly_eval_roles"])
+    if args.with_write:
+        for role_name in perms["optional_write_roles"]:
+            if role_name not in graph_roles:
+                graph_roles.append(role_name)
 
     required_resource_access = []
     role_grants: list[tuple[str, str, str]] = []
@@ -267,7 +270,8 @@ def main() -> None:
             for r in otel_found:
                 role_grants.append((otel_sp_id, r["id"], r["_name"]))
 
-    print(f"Target tenant: {tenant_id}")
+    mode = "READ-WRITE (--with-write)" if args.with_write else "READ-ONLY (default, zero write roles)"
+    print(f"Target tenant: {tenant_id} | Mode: {mode}")
     print(f"Resolved Microsoft Graph roles ({len(graph_found)}): {[r['_name'] for r in graph_found]}")
     if graph_missing:
         print(f"WARN: Graph roles not found in tenant: {graph_missing}")
@@ -372,8 +376,7 @@ def main() -> None:
             print(f"WARN: Token verification did not succeed yet (Entra replication can take 30-60s): {last_exc}")
 
     print("\nNext commands:")
-    print("  python3 eval_a365.py --out evidence.json")
-    print("  python3 otel_probe.py --out uc11-otel-evidence.json")
+    print("  python3 eval_a365.py --probe-otel --out evidence.json")
     print(f"  python3 bootstrap_app.py --delete --display-name \"{args.display_name}\"  # optional PoC teardown")
 
 

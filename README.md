@@ -9,33 +9,37 @@ Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell
 3. **`otel_probe.py`** - Dedicated `UC-11` OpenTelemetry evaluation utility. Checks tenant observability eligibility, sends one spec-compliant OTLP/HTTP+JSON `invoke_agent` span, and interprets per-sink routing (`flashpoint`, `sentinel`, `esp`).
 4. **`bulk_assign_owners.py`** - Forensic audit and bulk assignment for ownerless and sponsorless `microsoft.graph.agentIdentity` records. Classifies origin (Copilot Studio, Security Copilot, Azure AI Foundry, or Custom Blueprint), runs in dry-run mode by default, and supports `--apply`, `--owners-only`, and `--sponsors-only`.
 5. **`graph_auth.py`** - Certificate-backed RS256 client-assertion helper (`x5t` SHA-1 thumbprint, zero client secrets) with automatic `.env` loading.
-6. **`permissions.json`** - Least-privilege application permission matrix split into core active Graph roles, five optional read-only Graph roles, and `Agent365.Observability.OtelWrite`.
+6. **`permissions.json`** - Strictly read-only default permission matrix (14 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
 
-## Quick start (one-command Entra setup)
+## Quick start (read-only by default, <5 minutes)
+
+By default, `bootstrap_app.py` requests **strictly read-only** Microsoft Graph roles (`14x *.Read.All`) plus `Agent365.Observability.OtelWrite` (zero write permissions in Entra) so security teams can get fast approval without Change Advisory Board delays.
 
 ```bash
 pip install -r requirements.txt
-
-# 1. Sign in to Azure CLI as a Global Admin or Cloud Application Admin
 az login --tenant "<your-tenant-guid>" --allow-no-subscriptions
 
-# 2. Preview permissions (optional dry-run)
-python3 bootstrap_app.py --full --dry-run
+# 1. Create single-tenant read-only cert-backed app, grant consent, write .env, and verify auth
+python3 bootstrap_app.py
 
-# 3. Create single-tenant cert-backed app, request roles, consent, and write .env
-python3 bootstrap_app.py --full
+# 2. Run the full evaluation + live UC-11 OTel span check in one command
+#    Prints an executive scorecard and saves both evidence.json and evidence.md
+python3 eval_a365.py --probe-otel --out evidence.json
 
-# 4. Run full read-only evaluation (automatically loads .env)
-python3 eval_a365.py --out evidence.json
-
-# 5. Audit ownerless and sponsorless agents (dry-run)
+# 3. Audit ownerless and sponsorless agents (read-only dry-run)
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>"
 
-# 6. Bulk-assign owners and sponsors (writes changes + 10s replication wait)
-python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
-
-# 7. Optional clean teardown after your evaluation
+# 4. Optional clean teardown after your evaluation
 python3 bootstrap_app.py --delete
+```
+
+**Zero-install option (locked-down corporate laptops)**: Run the exact same commands inside **Azure Cloud Shell (Bash)**, which already includes Python 3 and an authenticated `az` session (skip `az login`).
+
+**Need write remediation (`bulk_assign_owners.py --apply`)?** Re-run with `--with-write --reuse-existing` to add the 5 optional `.ReadWrite.All` roles:
+
+```bash
+python3 bootstrap_app.py --with-write --reuse-existing
+python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
 ```
 
 **Note on `UC-20` (`ediscoveryCases`)**: Microsoft Purview eDiscovery enforces its own data-plane RBAC in addition to Graph `eDiscovery.Read.All`. A brand-new least-privilege Service Principal will return `HTTP 200` on all other 13 checks immediately and `HTTP 401` on `UC-20_ediscoveryCases` until you register its Enterprise Application Object ID in Security & Compliance PowerShell (`Connect-IPPSSession` -> `New-ServicePrincipal -AppId <appId> -ObjectId <spObjectId>`, `Add-RoleGroupMember -Identity "eDiscoveryManager" -Member <spObjectId>`, `Add-eDiscoveryCaseAdmin -User <spObjectId>`).
