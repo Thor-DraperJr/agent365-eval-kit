@@ -258,7 +258,15 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         comp = sum(1 for x in devs if x.get("complianceState") == "compliant")
         noncomp = len(devs) - comp
         st_label = "GAP" if noncomp > 0 else "READY"
-        rows.append(("UC-08", "Shadow AI & Intune endpoints", st_label, f"{len(devs)} Intune devices ({comp} compliant, {noncomp} non-compliant)"))
+        la_rows = (report.get("UC-08_localAgents", {}).get("body") or {}).get("results", []) if st("UC-08_localAgents") == 200 else []
+        tvm_rows = (report.get("UC-08_tvmShadowAi", {}).get("body") or {}).get("results", []) if st("UC-08_tvmShadowAi") == 200 else []
+        la_names = ", ".join(f"{r.get('Name')} ({r.get('LifecycleStatus') or 'Active'})" for r in la_rows[:3])
+        la_note = f"; {len(la_rows)} LocalAgents ({la_names})" if la_rows else "; 0 LocalAgents"
+        tvm_note = f"; {len(tvm_rows)} TVM desktop AI apps" if tvm_rows else ""
+        active_la = sum(1 for r in la_rows if str(r.get("LifecycleStatus") or "active").lower() != "deleted")
+        if active_la or tvm_rows:
+            st_label = "GAP"
+        rows.append(("UC-08", "Shadow AI & Intune endpoints", st_label, f"{len(devs)} Intune devices ({comp} compliant, {noncomp} non-compliant){la_note}{tvm_note}"))
     else:
         rows.append(("UC-08", "Shadow AI & Intune endpoints", "FAIL", f"HTTP {st('UC-17_intuneDevices')}"))
 
@@ -505,6 +513,8 @@ def main() -> None:
         "UC-06_lifecycleWorkflows": call("GET", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,category,isEnabled", h),
         "UC-14_accessPackages": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName,description", h),
         "UC-17_intuneDevices": call("GET", "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState", h),
+        "UC-08_localAgents": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | where Platform == 'LocalAgents' | summarize arg_max(Timestamp, *) by AgentId | project Name, Version, LifecycleStatus, Model, McpServers | top 15 by Name asc"}),
+        "UC-08_tvmShadowAi": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "DeviceTvmSoftwareInventory | where SoftwareName has_any ('ollama', 'claude', 'chatgpt', 'openclaw', 'lmstudio', 'cursor') | summarize Devices=dcount(DeviceId) by SoftwareVendor, SoftwareName | top 15 by Devices desc"}),
         "UC-12_mcpPolicies": call("GET", "https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name,settings", h),
         "UC-12_tlsInspectionPolicies": call("GET", "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name,settings", h),
         "UC-12_gsaFilteringProfiles": call("GET", "https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,state&$expand=policies", h),

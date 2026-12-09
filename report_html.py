@@ -202,6 +202,15 @@ def render_html(
             f"<tr><td>{_esc(r.get('Title'))}</td><td>{_esc(r.get('Severity'))}</td><td>{_esc(r.get('Category'))}</td><td><strong>{_esc(r.get('AlertCount', 0))}</strong></td></tr>"
             for r in top_alerts[:5]
         )
+        la_list = (report.get("UC-08_localAgents", {}).get("body") or {}).get("results", [])
+        la_trs = "".join(
+            f"<tr><td><strong>{_esc(r.get('Name'))}</strong></td><td>{_esc(r.get('Version'))}</td><td>{_esc(r.get('LifecycleStatus') or 'Active')}</td><td>{_esc(r.get('Model'))}</td><td>{len(r.get('McpServers') or [])}</td></tr>"
+            for r in la_list[:6]
+        )
+        la_block = (
+            f'<h3 style="margin-top:14px;">Local Shadow AI Agents Discovered (AgentsInfo: LocalAgents)</h3>'
+            f'<table><thead><tr><th>Name</th><th>Version</th><th>Status</th><th>Model</th><th>MCP Servers</th></tr></thead><tbody>{la_trs}</tbody></table>'
+        ) if la_list else ""
         def_html = f"""
         <section class="card">
           <h2>Defender AgentsInfo Exposure &amp; Top Alerts (Live KQL Snippets)</h2>
@@ -215,6 +224,7 @@ def render_html(
               <table><thead><tr><th>Risk Indicator</th><th>Severity</th><th>Type</th><th>Count</th></tr></thead><tbody>{risk_rows or '<tr><td colspan="4">No rows</td></tr>'}</tbody></table>
             </div>
           </div>
+          {la_block}
           <h3 style="margin-top:14px;">Top Defender Alerts (30d, Top 5)</h3>
           <table><thead><tr><th>Alert Title</th><th>Severity</th><th>Category</th><th>Count</th></tr></thead><tbody>{alert_rows or '<tr><td colspan="4">No alerts in 30d</td></tr>'}</tbody></table>
         </section>"""
@@ -297,7 +307,7 @@ def render_html(
   <header>
     <div>
       <h1>Microsoft Agent 365 Proof of Value Report</h1>
-      <div class="meta">Tenant: <code>{_esc(tenant_id)}</code> &middot; Generated: <code>{_esc(run_at)}</code></div>
+      <div class="meta">Tenant: <code>{_esc(tenant_id)}</code> &middot; Run timestamp (UTC): <code>{_esc(run_at)}</code></div>
     </div>
     <button class="btn" onclick="window.print()">Print / Save PDF</button>
   </header>
