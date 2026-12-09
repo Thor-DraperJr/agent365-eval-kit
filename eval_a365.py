@@ -251,8 +251,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     # UC-07: Custom/third-party agent onboarding
     if st("UC-01_agentBlueprints") == 200:
         bp = vals("UC-01_agentBlueprints")
-        custom = [b for b in bp if "copilot" not in (b.get("displayName") or "").lower()]
-        rows.append(("UC-07", "Custom agent onboarding", "PASS", f"{len(custom)} custom blueprints ({len(bp)} total blueprints)"))
+        rows.append(("UC-07", "Custom agent onboarding", "PASS" if bp else "READY", f"{len(bp)} tenant-registered agent blueprints (Foundry / custom / 3P)"))
     else:
         rows.append(("UC-07", "Custom agent onboarding", "FAIL", f"HTTP {st('UC-01_agentBlueprints')}"))
 
@@ -335,14 +334,21 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     # UC-14: JIT Access Packages
     if st("UC-14_accessPackages") == 200:
         ap = vals("UC-14_accessPackages")
-        agent_ap = [p for p in ap if any(k in (p.get("displayName") or "").lower() for k in ("agent", "idg-ai", "a365", "ai-ap"))]
-        if len(agent_ap) == 0:
-            rows.append(("UC-14", "JIT Entra Access Packages", "GAP", f"0 agent access packages ({len(ap)} total); run deploy_baseline_policies.py"))
+        ap_pols = vals("UC-14_apPolicies") if st("UC-14_apPolicies") == 200 else []
+        agent_ap_ids = set()
+        for pol in ap_pols:
+            scope = str(pol.get("allowedTargetScope") or "").lower()
+            targs = " ".join(str(t.get("@odata.type") or "").lower() for t in (pol.get("specificAllowedTargets") or []))
+            if "agent" in scope or "agent" in targs:
+                ap_obj = pol.get("accessPackage") or {}
+                agent_ap_ids.add(ap_obj.get("id") or pol.get("id"))
+        if not agent_ap_ids:
+            rows.append(("UC-14", "JIT Entra Access Packages", "GAP", f"0 agent-targeted access packages ({len(ap)} total); run deploy_baseline_policies.py"))
         else:
             ap_asg = vals("UC-14_apAssignments") if st("UC-14_apAssignments") == 200 else []
             ap_deliv = sum(1 for a in ap_asg if str(a.get("state", "")).lower() == "delivered")
             ap_exp = sum(1 for a in ap_asg if str(a.get("state", "")).lower() == "expired")
-            rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(agent_ap)} agent packages ({len(ap)} total); assignments: {ap_deliv} provisioned, {ap_exp} expired"))
+            rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(agent_ap_ids)} agent-targeted packages ({len(ap)} total); assignments: {ap_deliv} provisioned, {ap_exp} expired"))
     else:
         rows.append(("UC-14", "JIT Entra Access Packages", "FAIL", f"HTTP {st('UC-14_accessPackages')}"))
 
@@ -520,6 +526,7 @@ def main() -> None:
         "UC-06_lifecycleWorkflows": call("GET", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,category,isEnabled", h),
         "UC-06_deletedAgentIdentities": call("GET", "https://graph.microsoft.com/beta/directory/deletedItems/microsoft.graph.servicePrincipal?$select=id,displayName,deletedDateTime,servicePrincipalType&$top=50", h),
         "UC-14_accessPackages": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName,description", h),
+        "UC-14_apPolicies": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/assignmentPolicies?$expand=accessPackage($select=id,displayName)&$top=100", h),
         "UC-14_apAssignments": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/assignments?$select=id,state,status,expiredDateTime&$top=50", h),
         "UC-17_intuneDevices": call("GET", "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState", h),
         "UC-08_localAgents": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | where Platform == 'LocalAgents' | summarize arg_max(Timestamp, *) by AgentId | project Name, Version, LifecycleStatus, Model, McpServers | top 15 by Name asc"}),
