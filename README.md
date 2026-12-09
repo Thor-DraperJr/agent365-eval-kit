@@ -172,6 +172,19 @@ Use this playbook when Agent 365 is activated in a firm's tenant and you want to
 6. **`deploy_baseline_policies.py --apply` or `--deploy-gaps` returns `HTTP 403`**: The app was bootstrapped in read-only mode. Upgrade once with `python3 bootstrap_app.py --with-write --reuse-existing` (add `--browser-consent` if split-duty).
 7. **`deploy_baseline_policies.py --delete` returns `HTTP 400` (`InvalidDeleteEntitlementHasGrants`)**: If you just ran `--unassign-agent`, Entra's async removal queue takes ~3 minutes to finish revoking the grant. Wait 3 minutes and re-run `python3 deploy_baseline_policies.py --delete`.
 
+## Tenant settings and impact on affected teams
+
+Activating Agent 365 does not automatically reject agents created without an Owner or lock down who can register new blueprints. In Microsoft Entra Agent ID, `/owners` is optional at creation time (there is no native tenant toggle that blocks empty owners), and ongoing sponsor or inactivity enforcement requires enabling explicit tenant settings. Before flipping these controls from audit/report-only to enforced, brief the affected teams:
+
+1. **Restrict blueprint creation (`Users can create agent blueprints = No`)**: Limits new blueprint registration to **Agent ID Developer** and **Agent ID Administrator** roles, and ensures fleet blueprint principals cannot mint agent identities until an admin grants `AgentIdentity.CreateAsManager` ([Create an agent identity blueprint](https://learn.microsoft.com/en-us/entra/agent-id/create-blueprint)).
+   - **Impact on Developers**: Developers lose ad-hoc blueprint self-service and must request **Agent ID Developer** (ideally via PIM) or use an approved platform intake process. Existing blueprint owners can still create child agent identities under already-approved blueprints.
+   - **Impact on Low-Code Makers**: Does not block Copilot Studio or M365 Copilot agent creation (those use Microsoft first-party blueprints and must be gated separately in Power Platform and M365 Admin Center).
+2. **Enable Default Agent Identity Inactivity Policy (`60d` notify, `90d` disable, `455d` delete)**: Toggle on in `Entra > ID Governance > Lifecycle Workflows > Lifecycle Policies > Agent ID (Preview)` ([Default inactivity policy](https://learn.microsoft.com/en-us/entra/id-governance/agent-default-inactivity-policy)).
+   - **Impact on Sponsors & IT Ops**: Sponsors receive 60-day warnings, but once Entra disables an agent at day 90 (for example, an idle quarter-end finance bot), **sponsors cannot re-enable or restore it**. Only an assigned **Owner** or Entra Admin can recover a disabled or soft-deleted agent.
+3. **Enable Minimum Sponsor Requirement & Periodic Reconfirmation**: Configure a custom Agent ID Lifecycle Policy in the same blade requiring at least `1` sponsor and periodic sponsor reconfirmation at `https://myaccount.microsoft.com/agents` ([Agent ID lifecycle policies](https://learn.microsoft.com/en-us/entra/id-governance/agent-lifecycle-policies)).
+   - **Impact on Sponsors & Legacy Workloads**: Sponsors must click **Extend** on each cycle or the agent auto-disables (assigning a cosponsor or Microsoft 365 group avoids PTO bottlenecks). Always run `bulk_assign_owners.py` **before** enforcing this policy so legacy or Azure AI Foundry agents with zero human sponsors are backfilled instead of unexpectedly disabled.
+4. **Move `AI-CA01-HighRisk` and GSA MCP Firewall from report-only/disabled to enforced**: Review Conditional Access Insights and GSA MCP logs on pilot agents first so security teams verify zero false positives on high-volume automation before blocking live tokens or MCP tool calls.
+
 ## Companion guide
 
 Full `UC-01` through `UC-20` request/response walkthrough: https://thordraperjr.com/tech/proving-agent-365-use-cases-programmatically/
