@@ -204,7 +204,12 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         h_total = sum(int(r.get("AlertCount", 0)) for r in h_rows if isinstance(r, dict))
         a_cnt = len(vals("UC-04_alertsV2")) if st("UC-04_alertsV2") == 200 else "n/a"
         i_cnt = len(vals("UC-04_incidents")) if st("UC-04_incidents") == 200 else "n/a"
-        rows.append(("UC-04", "Defender KQL, alerts & incidents", "PASS", f"{h_total} alerts (30d KQL), {a_cnt} alerts_v2, {i_cnt} incidents"))
+        ai_plat = (report.get("UC-04_agentsInfoPlatforms", {}).get("body") or {}).get("results", []) if st("UC-04_agentsInfoPlatforms") == 200 else []
+        ai_tot = sum(int(r.get("Agents", 0)) for r in ai_plat)
+        ai_risks = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", []) if st("UC-04_agentsInfoRisks") == 200 else []
+        med_risks = sum(int(r.get("Count", 0)) for r in ai_risks if (r.get("Severity") or "").lower() in ("medium", "high"))
+        extra = f", {ai_tot} AgentsInfo ({med_risks} Med/High risk indicators)" if ai_tot else ""
+        rows.append(("UC-04", "Defender KQL, alerts & incidents", "PASS", f"{h_total} alerts (30d), {i_cnt} incidents{extra}"))
     else:
         rows.append(("UC-04", "Defender KQL, alerts & incidents", "FAIL", f"HTTP {st('UC-04_defenderHunting')}"))
 
@@ -486,7 +491,9 @@ def main() -> None:
         "UC-01_agentIdentities": call("GET", "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime", h),
         "UC-01_agentBlueprints": call("GET", "https://graph.microsoft.com/beta/applications/microsoft.graph.agentIdentityBlueprint?$select=id,displayName,appId", h),
         "UC-03_conditionalAccess": call("GET", "https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName,state,conditions", h),
-        "UC-04_defenderHunting": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AlertInfo | where Timestamp > ago(30d) | summarize AlertCount=count() by ServiceSource, Severity"}),
+        "UC-04_defenderHunting": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AlertInfo | where Timestamp > ago(30d) | summarize AlertCount=count() by Title, ServiceSource, Severity, Category | top 8 by AlertCount desc"}),
+        "UC-04_agentsInfoPlatforms": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | summarize Agents=count(), WithEntraId=countif(isnotempty(EntraAgentID)), WithMcp=countif(isnotnull(McpServers) and tostring(McpServers) != '[]') by Platform | top 8 by Agents desc"}),
+        "UC-04_agentsInfoRisks": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | mv-expand r = RiskIndicators | extend rj = parse_json(tostring(r)) | where isnotempty(tostring(rj['title'])) | summarize Count=count() by RiskTitle=tostring(rj['title']), Severity=tostring(rj['severity']), IsBlastRadius=tostring(rj['isBlastRadius']), IsExposure=tostring(rj['isExposure']) | top 10 by Count desc"}),
         "UC-04_alertsV2": call("GET", "https://graph.microsoft.com/v1.0/security/alerts_v2?$top=5&$select=id,title,severity,status,serviceSource", h),
         "UC-04_incidents": call("GET", "https://graph.microsoft.com/v1.0/security/incidents?$top=5&$select=id,displayName,severity,status", h),
         "UC-05_sensitivityLabels": call("GET", "https://graph.microsoft.com/v1.0/security/dataSecurityAndGovernance/sensitivityLabels?$select=id,name,isEnabled", h),

@@ -131,6 +131,42 @@ def render_html(
       </div>
     </section>"""
 
+
+    # Compact technical Defender AgentsInfo + Top Alerts snippet card
+    def_html = ""
+    ai_plat = (report.get("UC-04_agentsInfoPlatforms", {}).get("body") or {}).get("results", [])
+    ai_risks = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", [])
+    top_alerts = (report.get("UC-04_defenderHunting", {}).get("body") or {}).get("results", [])
+    if ai_plat or ai_risks or top_alerts:
+        plat_rows = "".join(
+            f"<tr><td>{_esc(r.get('Platform') or 'Unknown')}</td><td><strong>{_esc(r.get('Agents', 0))}</strong></td><td>{_esc(r.get('WithEntraId', 0))}</td><td>{_esc(r.get('WithMcp', 0))}</td></tr>"
+            for r in ai_plat[:6]
+        )
+        risk_rows = "".join(
+            f"<tr><td>{_esc(r.get('RiskTitle'))}</td><td>{_esc(r.get('Severity') or 'Info')}</td><td>{'Blast Radius' if str(r.get('IsBlastRadius')).lower()=='true' else ('Exposure' if str(r.get('IsExposure')).lower()=='true' else 'Signal')}</td><td><strong>{_esc(r.get('Count', 0))}</strong></td></tr>"
+            for r in ai_risks[:8]
+        )
+        alert_rows = "".join(
+            f"<tr><td>{_esc(r.get('Title'))}</td><td>{_esc(r.get('Severity'))}</td><td>{_esc(r.get('Category'))}</td><td><strong>{_esc(r.get('AlertCount', 0))}</strong></td></tr>"
+            for r in top_alerts[:5]
+        )
+        def_html = f"""
+        <section class="card">
+          <h2>Defender AgentsInfo Exposure &amp; Top Alerts (Live KQL Snippets)</h2>
+          <div class="story-grid">
+            <div>
+              <h3>AgentsInfo by Platform (Top 6)</h3>
+              <table><thead><tr><th>Platform</th><th>Agents</th><th>Entra ID</th><th>MCP</th></tr></thead><tbody>{plat_rows or '<tr><td colspan="4">No rows</td></tr>'}</tbody></table>
+            </div>
+            <div>
+              <h3>Top RiskIndicators (Top 8)</h3>
+              <table><thead><tr><th>Risk Indicator</th><th>Severity</th><th>Type</th><th>Count</th></tr></thead><tbody>{risk_rows or '<tr><td colspan="4">No rows</td></tr>'}</tbody></table>
+            </div>
+          </div>
+          <h3 style="margin-top:14px;">Top Defender Alerts (30d, Top 5)</h3>
+          <table><thead><tr><th>Alert Title</th><th>Severity</th><th>Category</th><th>Count</th></tr></thead><tbody>{alert_rows or '<tr><td colspan="4">No alerts in 30d</td></tr>'}</tbody></table>
+        </section>"""
+
     # Full scorecard table
     table_rows = []
     for uc, ctrl, verdict, finding in rows:
@@ -223,6 +259,7 @@ def render_html(
   {delta_html}
   {gaps_html}
   {story_cards}
+  {def_html}
   <section class="card">
     <h2>Full Evaluation Scorecard</h2>
     <table>
