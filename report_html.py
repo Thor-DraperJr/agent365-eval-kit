@@ -53,7 +53,6 @@ def render_html(
     uc_why: dict[str, str],
     before_rows: list[tuple[str, str, str, str]] | None = None,
 ) -> str:
-    row_map = {r[0]: r for r in rows}
     passed = sum(1 for r in rows if r[2] == "PASS")
     ready = sum(1 for r in rows if r[2] == "READY")
     gaps = [r for r in rows if r[2] == "GAP"]
@@ -66,12 +65,18 @@ def render_html(
     origin_text = ", ".join(f"{k}: {v}" for k, v in sorted(by_origin.items(), key=lambda x: -x[1])) or "None detected"
     mo = audit.get("missing_owner_count", 0)
     ms = audit.get("missing_sponsor_count", 0)
+    with_owner = max(total_agents - mo, 0)
+    with_sponsor = max(total_agents - ms, 0)
     gc = audit.get("group_cosponsor_count", 0)
     hr = len(audit.get("high_risk_agents") or [])
+
     all_ag = ((report.get("UC-01_agentIdentities") or {}).get("body") or {}).get("value", [])
     en_ag = sum(1 for a in all_ag if a.get("accountEnabled") is True)
     dis_ag = sum(1 for a in all_ag if a.get("accountEnabled") is False)
-    del_ag = [d for d in (((report.get("UC-06_deletedAgentIdentities") or {}).get("body") or {}).get("value", [])) if d.get("@odata.type") == "#microsoft.graph.agentIdentity"]
+    del_ag = [
+        d for d in (((report.get("UC-06_deletedAgentIdentities") or {}).get("body") or {}).get("value", []))
+        if d.get("@odata.type") == "#microsoft.graph.agentIdentity"
+    ]
     del_cnt = len(del_ag)
 
     # Optional Before vs After Delta section
@@ -112,49 +117,44 @@ def render_html(
           <ul>{items}</ul>
         </section>"""
 
-    # 4-pillar executive value story backed by live tenant numbers
-    story_cards = f"""
+    # Agent Inventory & Accountability Overview card
+    inv_html = f"""
     <section class="card">
-      <h2>Why Microsoft Agent 365 Adds Unique Value in This Tenant</h2>
-      <div class="story-grid">
-        <div class="story-item">
-          <h3>1. Unified Registry &amp; Accountability</h3>
-          <p><strong>{total_agents} agents</strong> discovered across builders ({_esc(origin_text)}). Ownerless: <strong>{mo}</strong>, sponsorless: <strong>{ms}</strong>, M365 group cosponsor coverage: <strong>{gc}/{total_agents}</strong>, provisioned: <strong>{en_ag} enabled / {dis_ag} disabled</strong>, deprovisioned (soft-deleted): <strong>{del_cnt}</strong>, high-risk Graph write roles: <strong>{hr}</strong>, static client secrets: <strong>0</strong>.</p>
-        </div>
-        <div class="story-item">
-          <h3>2. Non-Human Identity &amp; Lifecycle</h3>
-          <p><strong>UC-03 CA</strong>: {_esc(row_map.get('UC-03', ('','','',''))[3])}. <strong>UC-06 Lifecycle</strong>: {_esc(row_map.get('UC-06', ('','','',''))[3])}. <strong>UC-14 JIT Access</strong>: {_esc(row_map.get('UC-14', ('','','',''))[3])}.</p>
-        </div>
-        <div class="story-item">
-          <h3>3. MCP Network &amp; Prompt Boundaries</h3>
-          <p><strong>UC-12 GSA MCP Firewall</strong>: {_esc(row_map.get('UC-12', ('','','',''))[3])}. <strong>UC-05 Sensitivity Labels</strong>: {_esc(row_map.get('UC-05', ('','','',''))[3])}.</p>
-        </div>
-        <div class="story-item">
-          <h3>4. Single-Pipe 3-Plane Observability</h3>
-          <p><strong>UC-11 OTel Routing</strong>: {_esc(row_map.get('UC-11', ('','','',''))[3])}. <strong>UC-04 Defender</strong>: {_esc(row_map.get('UC-04', ('','','',''))[3])}. <strong>UC-20 eDiscovery</strong>: {_esc(row_map.get('UC-20', ('','','',''))[3])}.</p>
-        </div>
+      <h2>Agent Inventory &amp; Accountability Overview</h2>
+      <div class="inv-grid">
+        <div class="inv-box"><div class="inv-num">{total_agents}</div><div class="inv-lbl">Entra Agents Discovered</div><div class="sub">{en_ag} provisioned &middot; {dis_ag} disabled &middot; {del_cnt} deprovisioned</div></div>
+        <div class="inv-box"><div class="inv-num {'ok' if mo == 0 else 'bad'}">{with_owner}/{total_agents}</div><div class="inv-lbl">Agents with Owners</div><div class="sub">{mo} missing owner</div></div>
+        <div class="inv-box"><div class="inv-num {'ok' if ms == 0 else 'bad'}">{with_sponsor}/{total_agents}</div><div class="inv-lbl">Agents with Sponsors</div><div class="sub">{ms} missing sponsor</div></div>
+        <div class="inv-box"><div class="inv-num">{gc}/{total_agents}</div><div class="inv-lbl">M365 Group Cosponsor</div><div class="sub">Centralized stale-agent notices</div></div>
+        <div class="inv-box"><div class="inv-num {'ok' if hr == 0 else 'bad'}">{hr}</div><div class="inv-lbl">High-Risk Graph Roles</div><div class="sub">0 static client secrets</div></div>
       </div>
+      <div class="sub" style="margin-top:10px;"><strong>By builder / origin:</strong> {_esc(origin_text)}</div>
     </section>"""
 
-
-
-    # Pre-Enforcement Readiness (Safe to Turn On?) card for Day-1 onboarding
+    # Pre-Enforcement Readiness (capability-based CA & Lifecycle detection — zero name matching)
     ai_risks_all = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", [])
     dormant_cnt = sum(int(r.get("Count", 0)) for r in ai_risks_all if "dormant" in str(r.get("RiskTitle", "")).lower())
     custom_bp = len((report.get("UC-01_agentBlueprints", {}).get("body") or {}).get("value", []))
+
+    # Capability-matched agent CA policies from UC-03 (by clientApplications.includeAgentIdServicePrincipals / agentIdRiskLevels)
+    agent_ca_cov = report.get("agentCaCoverage") or {}
+    agent_ca_names = {p.get("displayName") for p in (agent_ca_cov.get("policies") or []) if p.get("displayName")}
     ro_sum = report.get("caReportOnlySummary") or {}
     ro_pols = ro_sum.get("policies") or []
-    ro_wb = ro_sum.get("totalWouldBlock", 0)
     ro_sampled = ro_sum.get("signInsSampled", 0)
-    ai_ca_lines = [p for p in ro_pols if p["displayName"].startswith("AI-") or p["wouldBlock"] > 0][:5]
+    matched_ro = [p for p in ro_pols if p["displayName"] in agent_ca_names]
+    ro_wb = sum(int(p.get("wouldBlock", 0)) for p in matched_ro)
     ro_detail = "; ".join(
         f"{p['displayName']}: {p['wouldBlock']} would-block / {p['notApplied']} not-applied"
-        for p in ai_ca_lines
-    ) or f"{ro_wb} would-block across {ro_sampled} sampled service-principal sign-ins"
+        for p in matched_ro[:5]
+    ) or f"{len(agent_ca_names)} capability-matched agent CA policies; {ro_wb} would-block in last {ro_sampled} SP sign-ins"
+
     min_sp_status = "SAFE TO ENABLE" if ms == 0 else f"BACKFILL FIRST ({ms} sponsorless)"
     min_sp_cls = "pass" if ms == 0 else "gap"
     inact_cls = "ready" if (dormant_cnt > 0 or mo > 0) else "pass"
-    ca_cls = "pass" if ro_wb == 0 else "ready"
+    ca_cls = "pass" if (len(agent_ca_names) > 0 and ro_wb == 0) else ("gap" if len(agent_ca_names) == 0 else "ready")
+    ca_pill = "NO AGENT CA" if len(agent_ca_names) == 0 else (f"{ro_wb} WOULD-BLOCK")
+
     readiness_html = f"""
     <section class="card">
       <h2>Pre-Enforcement Readiness (Before Moving Policies to Enforced)</h2>
@@ -162,10 +162,10 @@ def render_html(
         <thead><tr><th>Tenant Policy</th><th>Mode</th><th>Readiness</th><th>Live Pre-Audit Evidence</th></tr></thead>
         <tbody>
           <tr>
-            <td><strong>Agent Conditional Access (AI-CA01 / AI-CA02)</strong></td>
+            <td><strong>Agent Conditional Access (any policy targeting agent identities)</strong></td>
             <td>Report-Only</td>
-            <td><span class="pill {ca_cls}">{'0 WOULD-BLOCK' if ro_wb == 0 else f'{ro_wb} WOULD-BLOCK'}</span></td>
-            <td>Sampled last {ro_sampled} service-principal sign-ins: {_esc(ro_detail)}.</td>
+            <td><span class="pill {ca_cls}">{ca_pill}</span></td>
+            <td>Detected <strong>{len(agent_ca_names)}</strong> CA policies targeting <code>agentIdServicePrincipals</code>. Sampled last {ro_sampled} SP sign-ins: {_esc(ro_detail)}.</td>
           </tr>
           <tr>
             <td><strong>Default Inactivity Policy (60d / 90d / 455d)</strong></td>
@@ -189,12 +189,13 @@ def render_html(
       </table>
     </section>"""
 
-    # Compact technical Defender AgentsInfo + Top Alerts snippet card
+    # Compact technical Defender AgentsInfo + LocalAgents + Top Alerts snippet card
     def_html = ""
     ai_plat = (report.get("UC-04_agentsInfoPlatforms", {}).get("body") or {}).get("results", [])
     ai_risks = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", [])
     top_alerts = (report.get("UC-04_defenderHunting", {}).get("body") or {}).get("results", [])
-    if ai_plat or ai_risks or top_alerts:
+    la_list = (report.get("UC-08_localAgents", {}).get("body") or {}).get("results", [])
+    if ai_plat or ai_risks or top_alerts or la_list:
         plat_rows = "".join(
             f"<tr><td>{_esc(r.get('Platform') or 'Unknown')}</td><td><strong>{_esc(r.get('Agents', 0))}</strong></td><td>{_esc(r.get('WithEntraId', 0))}</td><td>{_esc(r.get('WithMcp', 0))}</td></tr>"
             for r in ai_plat[:6]
@@ -207,7 +208,6 @@ def render_html(
             f"<tr><td>{_esc(r.get('Title'))}</td><td>{_esc(r.get('Severity'))}</td><td>{_esc(r.get('Category'))}</td><td><strong>{_esc(r.get('AlertCount', 0))}</strong></td></tr>"
             for r in top_alerts[:5]
         )
-        la_list = (report.get("UC-08_localAgents", {}).get("body") or {}).get("results", [])
         la_trs = "".join(
             f"<tr><td><strong>{_esc(r.get('Name'))}</strong></td><td>{_esc(r.get('Version'))}</td><td>{_esc(r.get('LifecycleStatus') or 'Active')}</td><td>{_esc(r.get('Model'))}</td><td>{len(r.get('McpServers') or [])}</td></tr>"
             for r in la_list[:6]
@@ -249,19 +249,6 @@ def render_html(
             f"</tr>"
         )
 
-    portal_links = """
-    <section class="card">
-      <h2>5-Minute Executive Portal Walkthrough</h2>
-      <ol class="walkthrough">
-        <li><strong>Agent Conditional Access (UC-03)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_AAD_ConditionalAccess/ConditionalAccessBlade/~/Policies" target="_blank" rel="noopener noreferrer">Entra Conditional Access Policies</a> (filter <code>AI-</code>; inspect Insights and reporting).</li>
-        <li><strong>Sponsor Lifecycle &amp; Inactivity (UC-06)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_AAD_IGA/LifecycleWorkflowsMenuBlade/~/Workflows" target="_blank" rel="noopener noreferrer">Entra Lifecycle Workflows</a> (inspect <code>AI-LW01-SponsorLeaver</code>, <code>AI-LW02-SponsorMover</code>, and Lifecycle Policies &gt; Agent ID).</li>
-        <li><strong>JIT Access Packages (UC-14)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_AAD_ERM/DashboardBlade/~/Catalogs" target="_blank" rel="noopener noreferrer">Entra Entitlement Management Catalogs</a> (open <code>AI-Agents</code> for <code>AI-AP01-Std-90d</code> and <code>AI-AP02-JIT-24h</code>).</li>
-        <li><strong>GSA MCP Firewall (UC-12)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_Azure_NetworkAccess/NetworkAccessMenuBlade" target="_blank" rel="noopener noreferrer">Global Secure Access</a> (inspect <code>AI-MCP01-Policy</code>, <code>AI-TLS01-MCP</code>, and <code>AI-GSA01-MCP</code>).</li>
-        <li><strong>Unified Inventory &amp; Attack Paths (UC-01, UC-13)</strong>: <a href="https://admin.microsoft.com/#/agents" target="_blank" rel="noopener noreferrer">M365 Admin Center &gt; Agents</a> (inventory &amp; topology) and <a href="https://security.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Defender Portal &gt; AI agents &gt; Agent pane &gt; Attack paths</a> (blast radius).</li>
-        <li><strong>SOC Hunting &amp; Purview DSPM (UC-04, UC-11, UC-16)</strong>: <a href="https://security.microsoft.com/v2/advanced-hunting" target="_blank" rel="noopener noreferrer">Defender Advanced Hunting</a> (<code>AgentsInfo</code>, <code>BehaviorInfo</code>, <code>CloudAppEvents</code>) and <a href="https://purview.microsoft.com/" target="_blank" rel="noopener noreferrer">Purview DSPM &gt; AI observability</a>.</li>
-      </ol>
-    </section>"""
-
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -282,13 +269,16 @@ def render_html(
   .kpi .num {{ font-size:1.75rem; font-weight:700; line-height:1.1; }}
   .kpi .lbl {{ font-size:0.78rem; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin-top:4px; }}
   .kpi.pass .num {{ color:#15803d; }} .kpi.ready .num {{ color:#0369a1; }} .kpi.gap .num {{ color:#b91c1c; }} .kpi.portal .num {{ color:#a16207; }}
+  .inv-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }}
+  .inv-box {{ background:#f8fafc; border:1px solid var(--border); border-radius:8px; padding:12px 14px; }}
+  .inv-num {{ font-size:1.45rem; font-weight:700; line-height:1.15; }}
+  .inv-num.ok {{ color:#15803d; }} .inv-num.bad {{ color:#b91c1c; }}
+  .inv-lbl {{ font-size:0.78rem; font-weight:600; color:var(--ink); margin-top:3px; }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:18px; }}
   .gap-card {{ border-left:4px solid #dc2626; background:#fef2f2; }}
   h2 {{ margin:0 0 12px; font-size:1.12rem; }}
   h3 {{ margin:0 0 6px; font-size:0.95rem; color:var(--accent); }}
   .story-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }}
-  .story-item {{ background:#f8fafc; border:1px solid var(--border); border-radius:8px; padding:12px 14px; }}
-  .story-item p {{ margin:0; font-size:0.88rem; color:#1e293b; }}
   table {{ width:100%; border-collapse:collapse; font-size:0.86rem; }}
   th, td {{ text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); vertical-align:top; }}
   th {{ font-size:0.76rem; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted); background:#f8fafc; }}
@@ -301,8 +291,6 @@ def render_html(
   .sub {{ font-size:0.78rem; color:var(--muted); margin-top:4px; }}
   code {{ background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:0.82rem; }}
   a {{ color:var(--accent); text-decoration:none; }} a:hover {{ text-decoration:underline; }}
-  .walkthrough {{ margin:0; padding-left:20px; font-size:0.88rem; }}
-  .walkthrough li {{ margin-bottom:6px; }}
   footer {{ text-align:center; color:var(--muted); font-size:0.8rem; margin-top:16px; }}
   @media print {{ .btn {{ display:none; }} body {{ background:#fff; }} .card {{ break-inside:avoid; }} }}
 </style>
@@ -325,7 +313,7 @@ def render_html(
   </section>
   {delta_html}
   {gaps_html}
-  {story_cards}
+  {inv_html}
   {readiness_html}
   {def_html}
   <section class="card">
@@ -335,7 +323,6 @@ def render_html(
       <tbody>{''.join(table_rows)}</tbody>
     </table>
   </section>
-  {portal_links}
   <footer>Generated by <a href="https://github.com/Thor-DraperJr/agent365-eval-kit" target="_blank" rel="noopener noreferrer">Thor-DraperJr/agent365-eval-kit</a></footer>
 </div>
 </body>

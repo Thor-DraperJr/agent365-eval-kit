@@ -230,7 +230,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     if st("UC-06_directoryAudits") == 200:
         da = len(vals("UC-06_directoryAudits"))
         wfs = vals("UC-06_lifecycleWorkflows") if st("UC-06_lifecycleWorkflows") == 200 else []
-        agent_wfs = [w for w in wfs if any(k in (w.get("displayName") or "").lower() for k in ("agent", "sponsor", "idg-ai", "a365"))]
+        agent_wfs = report.get("agentLifecycleWorkflows") or []
         has_leaver = any(w.get("category") == "leaver" for w in agent_wfs)
         has_mover = any(w.get("category") == "mover" for w in agent_wfs)
         if st("UC-06_lifecycleWorkflows") == 200 and len(agent_wfs) == 0:
@@ -557,6 +557,31 @@ def main() -> None:
                     rec["notApplied"] += 1
         ro_summary["policies"] = sorted(agg.values(), key=lambda x: (-x["wouldBlock"], -x["wouldPass"], x["displayName"]))[:10]
     report["caReportOnlySummary"] = ro_summary
+
+    # UC-06 capability-based Lifecycle Workflow detection (inspect actual Agent Sponsor taskDefinitionIds, never names)
+    AGENT_SPONSOR_TASK_IDS = {
+        "b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a",  # Transfer agent sponsorship to manager
+        "b8c4e1f9-3a7d-4b2e-9c5f-8d6a9b1c2e3f",  # Notify manager of sponsor
+        "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",  # Notify cosponsors
+    }
+    agent_lw_cap = []
+    if report["UC-06_lifecycleWorkflows"]["status"] == 200:
+        for wf in (report["UC-06_lifecycleWorkflows"].get("body") or {}).get("value", []):
+            wf_id = wf.get("id")
+            if not wf_id:
+                continue
+            r_wf = call("GET", f"https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows/{wf_id}?$expand=tasks", h)
+            tasks = (r_wf.get("body") or {}).get("tasks", []) if r_wf.get("status") == 200 else []
+            tids = {str(t.get("taskDefinitionId") or "").lower() for t in tasks}
+            if tids & AGENT_SPONSOR_TASK_IDS:
+                agent_lw_cap.append({
+                    "id": wf_id,
+                    "displayName": wf.get("displayName"),
+                    "category": wf.get("category"),
+                    "isEnabled": wf.get("isEnabled"),
+                    "matchedAgentTaskIds": sorted(tids & AGENT_SPONSOR_TASK_IDS),
+                })
+    report["agentLifecycleWorkflows"] = agent_lw_cap
 
     if report["UC-03_conditionalAccess"]["status"] == 200:
         ca_list = (report["UC-03_conditionalAccess"].get("body") or {}).get("value", [])
