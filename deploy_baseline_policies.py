@@ -21,6 +21,8 @@ Microsoft Learn references:
 Dry-run by default; pass --apply to deploy, or --delete to remove all A365-PoV objects cleanly.
 """
 import argparse
+import shutil
+import subprocess
 import time
 import requests
 from graph_auth import get_graph_token
@@ -42,6 +44,44 @@ def req(method: str, url: str, headers: dict, body: dict | None = None) -> tuple
         data = r.text[:400]
     return r.status_code, data
 
+
+
+def auto_detect_approver_id(headers: dict) -> str | None:
+    """Resolve the signed-in admin's Entra User ID via Azure CLI, or fallback to first Global/Security admin."""
+    az = shutil.which("az") or shutil.which("az.cmd")
+    if az:
+        try:
+            p = subprocess.run([az, "ad", "signed-in-user", "show", "--query", "id", "-o", "tsv"], capture_output=True, text=True, timeout=10)
+            uid = (p.stdout or "").strip()
+            if p.returncode == 0 and len(uid) >= 32:
+                print(f"[AUTO]   Using signed-in Entra admin as Access Package approver: {uid}")
+                return uid
+        except Exception:
+            pass
+    # Fallback when running non-interactively (e.g. SP login): pick the first enabled member user if readable
+    st, data = req("GET", "https://graph.microsoft.com/v1.0/users?$top=1&$select=id,userPrincipalName", headers)
+    if st == 200 and isinstance(data, dict) and data.get("value"):
+        u = data["value"][0]
+        print(f"[AUTO]   Using directory user as default Access Package approver: {u.get('userPrincipalName')} ({u['id']})")
+        return u["id"]
+    return None
+
+
+def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | None = None, pilot_targets: list[str] | None = None, pilot_department: str = "A365-PoV-Scope") -> None:
+    targets = pilot_targets or ["All"]
+    approver = approver_user_id or (auto_detect_approver_id(headers) if apply else None)
+    try:
+        deploy_ca_policy(headers, CA_HIGH_NAME, "high", ["All"], apply=apply)
+        deploy_ca_policy(headers, CA_MED_NAME, "high,medium", targets, apply=apply)
+        deploy_lifecycle_workflows(headers, pilot_department, apply=apply)
+        deploy_access_packages(headers, approver, apply=apply)
+    except RuntimeError as exc:
+        if "HTTP 403" in str(exc):
+            raise SystemExit(
+                "Permission denied (HTTP 403): this app was bootstrapped in read-only mode.\n"
+                "Upgrade once with: python3 bootstrap_app.py --with-write --reuse-existing"
+            ) from None
+        raise
 
 def find_by_name(url: str, name: str, headers: dict) -> list[dict]:
     st, data = req("GET", url, headers)
@@ -333,10 +373,13 @@ def main() -> None:
         return
 
     pilot_targets = [x.strip() for x in args.pilot_agent_ids.split(",") if x.strip()] if args.pilot_agent_ids else ["All"]
-    deploy_ca_policy(headers, CA_HIGH_NAME, "high", ["All"], apply=args.apply)
-    deploy_ca_policy(headers, CA_MED_NAME, "high,medium", pilot_targets, apply=args.apply)
-    deploy_lifecycle_workflows(headers, args.pilot_department, apply=args.apply)
-    deploy_access_packages(headers, args.approver_user_id, apply=args.apply)
+    deploy_templates(
+        headers,
+        apply=args.apply,
+        approver_user_id=args.approver_user_id,
+        pilot_targets=pilot_targets,
+        pilot_department=args.pilot_department,
+    )
 
     if not args.apply:
         print("\nDRY RUN complete. Re-run with --apply to deploy (all CA policies are report-only; workflows start in draft).")

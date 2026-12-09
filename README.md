@@ -44,7 +44,7 @@ python3 bootstrap_app.py --with-write --reuse-existing
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
 
 # Deploy starter Agent CA (report-only), Lifecycle Workflow (draft), and 24h JIT Access Package
-python3 deploy_baseline_policies.py --apply --approver-user-id "<entra-user-object-id>"
+python3 deploy_baseline_policies.py --apply
 
 # Run active enforcement proof (UC-02 sponsor gate, UC-06 kill-switch, UC-11/UC-16 OTel)
 python3 pov_controls.py --sponsor-user-id "<entra-user-object-id>"

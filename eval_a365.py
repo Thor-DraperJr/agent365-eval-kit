@@ -407,7 +407,7 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         "",
         "### Deployment & Validation Commands",
         "",
-        "1. **Deploy all starter templates (safe report-only/draft)**: `python3 deploy_baseline_policies.py --apply --approver-user-id <entra-user-object-id>` (requires `python3 bootstrap_app.py --with-write --reuse-existing`).",
+        "1. **Deploy all starter templates (safe report-only/draft)**: `python3 deploy_baseline_policies.py --apply` (or `python3 eval_a365.py --probe-otel --deploy-gaps`) (requires `python3 bootstrap_app.py --with-write --reuse-existing`).",
         "2. **Prove live enforcement (sponsor gate + kill-switch + tagged OTel trace)**: `python3 pov_controls.py --sponsor-user-id <entra-user-object-id>`.",
         "3. **Remediate ownerless/sponsorless agents**: `python3 bulk_assign_owners.py --target-user-id <entra-user-object-id> --apply`.",
         "",
@@ -509,6 +509,17 @@ def main() -> None:
     print("-" * 116)
     print(f"JSON evidence : {out_path}")
     print(f"Executive PoV : {md_path}")
+
+    gap_ucs = {r[0] for r in rows if r[2] in ("GAP", "READY") and r[0] in ("UC-03", "UC-06", "UC-14")}
+    if args.deploy_gaps:
+        if gap_ucs:
+            print(f"\nDeploying non-disruptive PoV templates for detected gaps ({', '.join(sorted(gap_ucs))})...")
+            from deploy_baseline_policies import deploy_templates
+            deploy_templates(headers, apply=True)
+        else:
+            print("\nNo UC-03/UC-06/UC-14 template gaps detected; nothing to deploy.")
+    elif gap_ucs:
+        print(f"\nTip: Detected template gaps ({', '.join(sorted(gap_ucs))}). Deploy non-disruptive templates with: python3 deploy_baseline_policies.py --apply")
 
 
 if __name__ == "__main__":
