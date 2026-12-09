@@ -364,6 +364,30 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     return rows
 
 
+UC_WHY = {
+    "UC-01": "Gives security teams a single inventory of every agent identity, blueprint, and assigned Graph write privilege so shadow agents cannot accumulate unseen blast radius.",
+    "UC-02": "Binds every autonomous agent to an accountable human sponsor so no agent runs without a named owner responsible for risk and reviews.",
+    "UC-03": "Applies automated risk-based Conditional Access (AI-CA01-HighRisk, AI-CA02-MedHighRisk) to autonomous agents that cannot complete interactive MFA.",
+    "UC-04": "Surfaces agent-related alerts and incidents in Defender XDR so SOC analysts can hunt and correlate AI threats alongside human and endpoint telemetry.",
+    "UC-05": "Verifies Purview sensitivity labels are active so agents respect enterprise data classification boundaries and do not leak labeled content.",
+    "UC-06": "Automates sponsor offboarding and role-change handoffs (AI-LW01-SponsorLeaver, AI-LW02-SponsorMover) and audit trails so departing employees never leave orphaned agents behind.",
+    "UC-07": "Separates code-first container blueprints from low-code Studio/Foundry agents so security teams can apply different review gates by origin.",
+    "UC-08": "Tracks Intune endpoint compliance alongside agent activity so unmanaged or non-compliant devices do not become shadow AI launchpads.",
+    "UC-09": "Audits /owners and /sponsors on every agent so legacy or migration-created agents with missing accountability are surfaced and backfilled.",
+    "UC-10": "Proves certificate-backed RS256 client_assertion authentication with zero static client secrets that could be leaked in code or CI logs.",
+    "UC-11": "Verifies live OpenTelemetry ingestion into Defender (flashpoint), Sentinel (sentinel), and Purview (esp) so agent reasoning and tool calls are observable end to end.",
+    "UC-12": "Enforces network-layer MCP server and per-tool allow/block controls via Global Secure Access MCP Firewall (AI-MCP01-Policy, AI-TLS01-MCP, AI-GSA01-MCP).",
+    "UC-13": "Visualizes agent-to-data and agent-to-tool relationships in Defender/Entra Agent Map to expose indirect blast radius before an incident occurs.",
+    "UC-14": "Replaces standing privileges with time-bound, approval-gated Entra Access Packages (AI-AP01-Std-90d, AI-AP02-JIT-24h) in a dedicated AI-Agents catalog.",
+    "UC-15": "Inspects tool arguments in real time before MCP execution via Defender Agent Tools Threat Protection to block prompt injection and data exfiltration inline.",
+    "UC-16": "Routes prompts and responses into Purview DSPM for AI (esp) so sensitive data policies detect and block PII or secret leakage at the prompt boundary.",
+    "UC-17": "Combines Global Secure Access traffic forwarding profiles with Intune device posture to restrict where and how agent traffic traverses the network.",
+    "UC-18": "Extends inventory and governance beyond Microsoft to external AI clouds (AWS, GCP, third-party SaaS) from one control plane.",
+    "UC-19": "Tracks per-agent usage and token/request volume so leadership can tie AI spend to business value and spot runaway loops early.",
+    "UC-20": "Preserves immutable agent audit records for Purview eDiscovery and legal hold so AI-assisted decisions meet regulatory retention requirements."
+}
+
+
 def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[str, str, str, str]]) -> str:
     passed = sum(1 for r in rows if r[2] == "PASS")
     ready = sum(1 for r in rows if r[2] == "READY")
