@@ -370,7 +370,7 @@ UC_WHY = {
     "UC-03": "Applies automated risk-based Conditional Access (AI-CA01-HighRisk, AI-CA02-MedHighRisk) to autonomous agents that cannot complete interactive MFA.",
     "UC-04": "Surfaces agent-related alerts and incidents in Defender XDR so SOC analysts can hunt and correlate AI threats alongside human and endpoint telemetry.",
     "UC-05": "Verifies Purview sensitivity labels are active so agents respect enterprise data classification boundaries and do not leak labeled content.",
-    "UC-06": "Automates sponsor offboarding and role-change handoffs (AI-LW01-SponsorLeaver, AI-LW02-SponsorMover) and audit trails so departing employees never leave orphaned agents behind.",
+    "UC-06": "Automates sponsor offboarding/mover handoffs (AI-LW01-SponsorLeaver, AI-LW02-SponsorMover) and stale-agent cleanup via Entra Agent ID Lifecycle Policies (60d notify, 90d disable, 455d auto-delete, customizable with 30d Owner/Admin soft-delete recovery) so idle or orphaned agents do not linger.",
     "UC-07": "Separates code-first container blueprints from low-code Studio/Foundry agents so security teams can apply different review gates by origin.",
     "UC-08": "Tracks Intune endpoint compliance alongside agent activity so unmanaged or non-compliant devices do not become shadow AI launchpads.",
     "UC-09": "Audits both /owners (technical identity control) and /sponsors (business accountability, leaver transfers, and access requests) so neither role is left empty on existing or migrated agents.",
