@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import requests
 from graph_auth import get_graph_token, load_dotenv
+from report_html import render_html
 from otel_probe import (
     OBSERVABILITY_BASE,
     OBSERVABILITY_SCOPE,
@@ -467,6 +468,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Institutional Microsoft Agent 365 PoV baseline evaluator (UC-01..UC-20).")
     parser.add_argument("--out", default="a365-eval-report.json", help="Path to write raw JSON evidence report")
     parser.add_argument("--md", help="Path to write readable Markdown PoV brief (defaults to <out-stem>.md)")
+    parser.add_argument("--html", help="Path to write executive HTML report (defaults to <out-stem>.html)")
+    parser.add_argument("--compare", help="Optional path to an earlier JSON report to render a Before vs. After Delta table")
     parser.add_argument("--probe-otel", action="store_true", help="Also submit one synthetic UC-11 OTLP span to verify Defender/Sentinel/Purview sink routing")
     parser.add_argument("--deploy-gaps", action="store_true", help="If UC-03/UC-06/UC-12/UC-14 templates are missing, deploy them non-disruptively (report-only/draft)")
     args = parser.parse_args()
@@ -538,12 +541,23 @@ def main() -> None:
     if otel_url:
         report["UC-11_otelForwarder"] = call("GET", otel_url, {"Accept": "application/json"})
 
+    rows = build_scorecard_rows(report)
+    report["scorecardRows"] = [list(r) for r in rows]
+
+    before_rows = None
+    if args.compare:
+        bdata = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        raw_b = bdata.get("scorecardRows")
+        before_rows = [tuple(r) for r in raw_b] if raw_b else build_scorecard_rows(bdata)
+
     out_path = Path(args.out)
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    rows = build_scorecard_rows(report)
     md_path = Path(args.md) if args.md else out_path.with_suffix(".md")
     md_path.write_text(render_markdown(tenant_id, run_at, report, rows), encoding="utf-8")
+
+    html_path = Path(args.html) if args.html else out_path.with_suffix(".html")
+    html_path.write_text(render_html(tenant_id, run_at, report, rows, UC_WHY, before_rows=before_rows), encoding="utf-8")
 
     passed = sum(1 for r in rows if r[2] == "PASS")
     ready = sum(1 for r in rows if r[2] == "READY")
@@ -560,7 +574,8 @@ def main() -> None:
         print(f"{uc:<7} {control:<33} {verdict:<11} {finding}")
     print("-" * 116)
     print(f"JSON evidence : {out_path}")
-    print(f"Executive PoV : {md_path}")
+    print(f"Executive MD  : {md_path}")
+    print(f"Executive HTML: {html_path}  (Cloud Shell: download {html_path})")
 
     gap_ucs = {r[0] for r in rows if r[2] in ("GAP", "READY") and r[0] in ("UC-03", "UC-06", "UC-12", "UC-14")}
     if args.deploy_gaps:
