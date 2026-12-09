@@ -17,7 +17,7 @@ UC_DOCS: dict[str, tuple[str, str]] = {
     "UC-10": ("Autonomous OAuth flow", "https://learn.microsoft.com/en-us/entra/agent-id/agent-autonomous-app-oauth-flow"),
     "UC-11": ("Microsoft OTel Distro", "https://learn.microsoft.com/en-us/microsoft-agent-365/developer/microsoft-opentelemetry"),
     "UC-12": ("GSA MCP firewall", "https://learn.microsoft.com/en-us/entra/global-secure-access/how-to-configure-mcp-firewall"),
-    "UC-13": ("M365 Agent Map", "https://learn.microsoft.com/en-us/microsoft-365/admin/manage/agent-map"),
+    "UC-13": ("Defender AI Agent Attack Paths", "https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-detection-protection"),
     "UC-14": ("Agent Access Packages", "https://learn.microsoft.com/en-us/entra/agent-id/agent-access-packages"),
     "UC-15": ("Real-time protection", "https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-real-time-protection"),
     "UC-16": ("Purview DSPM for AI", "https://learn.microsoft.com/en-us/purview/dspm-for-ai"),
@@ -68,6 +68,11 @@ def render_html(
     ms = audit.get("missing_sponsor_count", 0)
     gc = audit.get("group_cosponsor_count", 0)
     hr = len(audit.get("high_risk_agents") or [])
+    all_ag = ((report.get("UC-01_agentIdentities") or {}).get("body") or {}).get("value", [])
+    en_ag = sum(1 for a in all_ag if a.get("accountEnabled") is True)
+    dis_ag = sum(1 for a in all_ag if a.get("accountEnabled") is False)
+    del_ag = [d for d in (((report.get("UC-06_deletedAgentIdentities") or {}).get("body") or {}).get("value", [])) if d.get("@odata.type") == "#microsoft.graph.agentIdentity"]
+    del_cnt = len(del_ag)
 
     # Optional Before vs After Delta section
     delta_html = ""
@@ -114,7 +119,7 @@ def render_html(
       <div class="story-grid">
         <div class="story-item">
           <h3>1. Unified Registry &amp; Accountability</h3>
-          <p><strong>{total_agents} agents</strong> discovered across builders ({_esc(origin_text)}). Ownerless: <strong>{mo}</strong>, sponsorless: <strong>{ms}</strong>, M365 group cosponsor coverage: <strong>{gc}/{total_agents}</strong>, high-risk Graph write roles: <strong>{hr}</strong>, static client secrets: <strong>0</strong>.</p>
+          <p><strong>{total_agents} agents</strong> discovered across builders ({_esc(origin_text)}). Ownerless: <strong>{mo}</strong>, sponsorless: <strong>{ms}</strong>, M365 group cosponsor coverage: <strong>{gc}/{total_agents}</strong>, provisioned: <strong>{en_ag} enabled / {dis_ag} disabled</strong>, deprovisioned (soft-deleted): <strong>{del_cnt}</strong>, high-risk Graph write roles: <strong>{hr}</strong>, static client secrets: <strong>0</strong>.</p>
         </div>
         <div class="story-item">
           <h3>2. Non-Human Identity &amp; Lifecycle</h3>
@@ -252,7 +257,7 @@ def render_html(
         <li><strong>Sponsor Lifecycle &amp; Inactivity (UC-06)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_AAD_IGA/LifecycleWorkflowsMenuBlade/~/Workflows" target="_blank" rel="noopener noreferrer">Entra Lifecycle Workflows</a> (inspect <code>AI-LW01-SponsorLeaver</code>, <code>AI-LW02-SponsorMover</code>, and Lifecycle Policies &gt; Agent ID).</li>
         <li><strong>JIT Access Packages (UC-14)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_AAD_ERM/DashboardBlade/~/Catalogs" target="_blank" rel="noopener noreferrer">Entra Entitlement Management Catalogs</a> (open <code>AI-Agents</code> for <code>AI-AP01-Std-90d</code> and <code>AI-AP02-JIT-24h</code>).</li>
         <li><strong>GSA MCP Firewall (UC-12)</strong>: <a href="https://entra.microsoft.com/#view/Microsoft_Azure_NetworkAccess/NetworkAccessMenuBlade" target="_blank" rel="noopener noreferrer">Global Secure Access</a> (inspect <code>AI-MCP01-Policy</code>, <code>AI-TLS01-MCP</code>, and <code>AI-GSA01-MCP</code>).</li>
-        <li><strong>Unified Inventory &amp; Agent Map (UC-01, UC-13)</strong>: <a href="https://admin.microsoft.com/#/agents" target="_blank" rel="noopener noreferrer">Microsoft 365 Admin Center &gt; Agents</a> (Overview, Agent Map, Shadow AI).</li>
+        <li><strong>Unified Inventory &amp; Attack Paths (UC-01, UC-13)</strong>: <a href="https://admin.microsoft.com/#/agents" target="_blank" rel="noopener noreferrer">M365 Admin Center &gt; Agents</a> (inventory &amp; topology) and <a href="https://security.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Defender Portal &gt; AI agents &gt; Agent pane &gt; Attack paths</a> (blast radius).</li>
         <li><strong>SOC Hunting &amp; Purview DSPM (UC-04, UC-11, UC-16)</strong>: <a href="https://security.microsoft.com/v2/advanced-hunting" target="_blank" rel="noopener noreferrer">Defender Advanced Hunting</a> (<code>AgentsInfo</code>, <code>BehaviorInfo</code>, <code>CloudAppEvents</code>) and <a href="https://purview.microsoft.com/" target="_blank" rel="noopener noreferrer">Purview DSPM &gt; AI observability</a>.</li>
       </ol>
     </section>"""

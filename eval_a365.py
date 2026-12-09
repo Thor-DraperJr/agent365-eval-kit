@@ -240,7 +240,11 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
             rows.append(("UC-06", "Lifecycle workflows & audits", "GAP", f"{len(agent_wfs)} agent workflows (missing {missing_cat}); run deploy_baseline_policies.py"))
         else:
             wf_en = sum(1 for w in agent_wfs if w.get("isEnabled"))
-            rows.append(("UC-06", "Lifecycle workflows & audits", "PASS" if wf_en else "READY", f"{len(agent_wfs)} agent/sponsor workflows (leaver+mover, {wf_en} enabled), {da} audits"))
+            all_ag = vals("UC-01_agentIdentities") if st("UC-01_agentIdentities") == 200 else []
+            en_ag = sum(1 for a in all_ag if a.get("accountEnabled") is True)
+            dis_ag = sum(1 for a in all_ag if a.get("accountEnabled") is False)
+            del_ag = [d for d in (vals("UC-06_deletedAgentIdentities") if st("UC-06_deletedAgentIdentities") == 200 else []) if d.get("@odata.type") == "#microsoft.graph.agentIdentity"]
+            rows.append(("UC-06", "Lifecycle workflows & audits", "PASS" if wf_en else "READY", f"{len(agent_wfs)} workflows (leaver+mover, {wf_en} enabled); agents: {en_ag} provisioned, {dis_ag} disabled, {len(del_ag)} deprovisioned"))
     else:
         rows.append(("UC-06", "Lifecycle workflows & audits", "FAIL", f"HTTP {st('UC-06_directoryAudits')}"))
 
@@ -335,7 +339,10 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         if len(agent_ap) == 0:
             rows.append(("UC-14", "JIT Entra Access Packages", "GAP", f"0 agent access packages ({len(ap)} total); run deploy_baseline_policies.py"))
         else:
-            rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(agent_ap)} agent access packages ({len(ap)} total)"))
+            ap_asg = vals("UC-14_apAssignments") if st("UC-14_apAssignments") == 200 else []
+            ap_deliv = sum(1 for a in ap_asg if str(a.get("state", "")).lower() == "delivered")
+            ap_exp = sum(1 for a in ap_asg if str(a.get("state", "")).lower() == "expired")
+            rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(agent_ap)} agent packages ({len(ap)} total); assignments: {ap_deliv} provisioned, {ap_exp} expired"))
     else:
         rows.append(("UC-14", "JIT Entra Access Packages", "FAIL", f"HTTP {st('UC-14_accessPackages')}"))
 
@@ -511,7 +518,9 @@ def main() -> None:
         "UC-06_directoryAudits": call("GET", "https://graph.microsoft.com/v1.0/auditLogs/directoryAudits?$top=10", h),
         "UC-06_auditLogQueries": call("GET", "https://graph.microsoft.com/beta/security/auditLog/queries?$top=5&$select=id,displayName,status", h),
         "UC-06_lifecycleWorkflows": call("GET", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,category,isEnabled", h),
+        "UC-06_deletedAgentIdentities": call("GET", "https://graph.microsoft.com/beta/directory/deletedItems/microsoft.graph.servicePrincipal?$select=id,displayName,deletedDateTime,servicePrincipalType&$top=50", h),
         "UC-14_accessPackages": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName,description", h),
+        "UC-14_apAssignments": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/assignments?$select=id,state,status,expiredDateTime&$top=50", h),
         "UC-17_intuneDevices": call("GET", "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState", h),
         "UC-08_localAgents": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | where Platform == 'LocalAgents' | summarize arg_max(Timestamp, *) by AgentId | project Name, Version, LifecycleStatus, Model, McpServers | top 15 by Name asc"}),
         "UC-08_tvmShadowAi": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "DeviceTvmSoftwareInventory | where SoftwareName has_any ('ollama', 'claude', 'chatgpt', 'openclaw', 'lmstudio', 'cursor') | summarize Devices=dcount(DeviceId) by SoftwareVendor, SoftwareName | top 15 by Devices desc"}),
