@@ -11,11 +11,11 @@ Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell
 5. **`graph_auth.py`** - Certificate-backed RS256 client-assertion helper (`x5t` SHA-1 thumbprint, zero client secrets) with automatic `.env` loading.
 6. **`deploy_baseline_policies.py`** - Non-disruptively deploys (in safe report-only/draft mode) or deletes the 6-object Agent 365 PoV template: 2 report-only Agent CA policies (`A365-PoV-CA-01`, `A365-PoV-CA-02` with optional `--pilot-agent-ids`), 2 Agent Sponsor Lifecycle Workflows (`A365-PoV-LW-01` Leaver + `A365-PoV-LW-02` Mover), and a dedicated Agent Catalog with 2-tier Access Packages (`A365-PoV-AP-01` 90d Standard + `A365-PoV-AP-02` 24h Elevated JIT, plus live Assignment Policies when `--approver-user-id` is provided).
 7. **`pov_controls.py`** - Active enforcement validation with auto-cleanup: `UC-02` sponsorless-agent negative test, `UC-06` sandbox create/disable/delete kill-switch proof, and `UC-11`/`UC-16` tagged OTLP span routing.
-8. **`permissions.json`** - Strictly read-only default permission matrix (14 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
+8. **`permissions.json`** - Strictly read-only default permission matrix (16 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
 
 ## Quick start (read-only by default, <5 minutes)
 
-By default, `bootstrap_app.py` requests **strictly read-only** Microsoft Graph roles (`14x *.Read.All`) plus `Agent365.Observability.OtelWrite` (zero write permissions in Entra) so security teams can get fast approval without Change Advisory Board delays.
+By default, `bootstrap_app.py` requests **strictly read-only** Microsoft Graph roles (`16x *.Read.All`) plus `Agent365.Observability.OtelWrite` (zero write permissions in Entra) so security teams can get fast approval without Change Advisory Board delays.
 
 ```bash
 pip install -r requirements.txt
@@ -37,14 +37,19 @@ python3 bootstrap_app.py --delete
 
 **Zero-install option (locked-down corporate laptops)**: Run the exact same commands inside **Azure Cloud Shell (Bash)**, which already includes Python 3 and an authenticated `az` session (skip `az login`).
 
-**Need write remediation (`bulk_assign_owners.py --apply`)?** Re-run with `--with-write --reuse-existing` to add the 5 optional `.ReadWrite.All` roles:
+**Need write remediation (`bulk_assign_owners.py --apply`)?** Re-run with `--with-write --reuse-existing` to add the 7 optional `.ReadWrite.All` roles:
 
 ```bash
 python3 bootstrap_app.py --with-write --reuse-existing
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
 
 # Deploy starter Agent CA (report-only), Lifecycle Workflow (draft), and 24h JIT Access Package
+python3 eval_a365.py --probe-otel --deploy-gaps
+
+# Or deploy / assign / unassign a pilot agent directly:
 python3 deploy_baseline_policies.py --apply
+python3 deploy_baseline_policies.py --assign-agent "<agent-sp-object-id>"
+python3 deploy_baseline_policies.py --unassign-agent "<agent-sp-object-id>"
 
 # Run active enforcement proof (UC-02 sponsor gate, UC-06 kill-switch, UC-11/UC-16 OTel)
 python3 pov_controls.py --sponsor-user-id "<entra-user-object-id>"
@@ -108,6 +113,64 @@ python3 otel_probe.py --eligibility-only
    - `status: "not_routed"` -> that specific sink is not enabled or selected for the span type (check the `reason` field).
 4. **`HTTP 403 Forbidden` / `insufficient_scope`**: Grant and admin-consent `Agent365.Observability.OtelWrite` on `9b975845-388f-4429-889e-eab1ef63949c` (or confirm your Agent Identity is registered in Agent 365 and `{agentId}` matches the token `appid`/`azp` claim).
 5. **Confirm landing in portal**: After seeing `status: "sent"`, verify the trace appears in Microsoft Defender (`Assets > AI agents`). If you also run a persistent local OTel forwarder, set `A365_OTEL_STATS_URL="http://127.0.0.1:4319/stats"` so `eval_a365.py` captures cumulative forwarder counts.
+
+
+## Where to get every value
+
+Most values are **auto-discovered** by the kit (`.env`, `A365_TENANT_ID`, `A365_CLIENT_ID`, `.a365-certs/app-cert.pem`, `.a365-certs/app-key.pem`, and the default Access Package approver). You only need IDs if you run optional remediation or pilot-agent assignment commands:
+
+1. **Tenant ID (`<your-tenant-guid>`)**:
+   - **CLI**: `az account show --query tenantId -o tsv` (or omit `--tenant` if already signed into the target directory).
+   - **Portal**: Entra Admin Center (`https://entra.microsoft.com`) -> **Overview** -> **Tenant ID**.
+2. **User Object ID (`<entra-user-object-id>` for `--target-user-id` or `--sponsor-user-id`)**:
+   - **CLI (signed-in admin)**: `az ad signed-in-user show --query id -o tsv`
+   - **CLI (any user by UPN)**: `az ad user show --id "alice@contoso.com" --query id -o tsv`
+   - **Portal**: Entra Admin Center -> **Users** -> select user -> **Object ID**.
+3. **Pilot Agent Object ID (`<agent-sp-object-id>` for `--assign-agent` / `--unassign-agent` / `--pilot-agent-ids`)**:
+   - **From your `eval_a365.py` output**: `python3 -c "import json; [print(a['id'], a['displayName']) for a in json.load(open('evidence.json'))['UC-01_agentIdentities']['body']['value']]"`
+   - **CLI**: `az rest --method get --url "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?\$select=id,displayName" --query "value[].{id:id,name:displayName}" -o table`
+   - **Portal**: Entra Admin Center -> **Enterprise applications** (or **Agent ID**) -> select the agent -> **Object ID** (use Object ID, not Application ID).
+
+## Customer Field Playbook & Permission Troubleshooting
+
+Use this playbook when Agent 365 is activated in a firm's tenant and you want to cover maximum ground in one short session:
+
+### Track A: Global Administrator (fastest, <5 minutes in Azure Cloud Shell)
+
+1. Open **Azure Cloud Shell** (`https://shell.azure.com`, **Bash**). `az`, `python3`, `git`, and the admin's Entra session are already authenticated.
+2. Run:
+   ```bash
+   git clone https://github.com/Thor-DraperJr/agent365-eval-kit.git && cd agent365-eval-kit
+   python3 -m venv .venv && source .venv/bin/activate && pip install -q -r requirements.txt
+   python3 bootstrap_app.py
+   python3 eval_a365.py --probe-otel --out evidence.json
+   ```
+3. Review `evidence.md` (Executive PoV Brief). If the firm wants the non-disruptive PoV templates deployed (2 report-only Agent CA policies, 2 draft Sponsor Lifecycle Workflows, and 2-tier Agent Access Packages), run:
+   ```bash
+   python3 bootstrap_app.py --with-write --reuse-existing
+   python3 eval_a365.py --probe-otel --deploy-gaps --out evidence.json
+   ```
+
+### Track B: Split-Duty Security Admin / Cloud App Admin (no Global Admin)
+
+1. The Security Admin or Cloud Application Administrator creates the read-only app and generates a one-click consent link:
+   ```bash
+   python3 bootstrap_app.py --browser-consent
+   ```
+2. Copy the printed `https://login.microsoftonline.com/<tenant>/adminconsent?client_id=<appId>` URL and send it to a **Global Administrator** (or Privileged Role Administrator) to click **Accept** (takes 15 seconds; strictly read-only Graph roles + OTel write).
+3. As soon as consent is accepted, the Security Admin runs `python3 eval_a365.py --probe-otel --out evidence.json` with no further Global Admin involvement.
+
+### Track C: Permission & Error Troubleshooting Matrix
+
+`eval_a365.py` evaluates every endpoint independently and never aborts on a single `401`/`403`/`404`, so you always get maximum coverage in one pass:
+
+1. **`az login` fails with "No subscriptions found"**: Pass `az login --allow-no-subscriptions` (common on Entra/M365-only security tenants).
+2. **`bootstrap_app.py` fails on admin consent (PIM/CA blocks CLI consent)**: Re-run with `python3 bootstrap_app.py --reuse-existing --browser-consent` and approve in the browser.
+3. **`UC-20` (`ediscoveryCases`) returns `HTTP 401`**: Purview eDiscovery enforces data-plane RBAC beyond Graph `eDiscovery.Read.All`. Either skip during initial PoV (the other 19/20 use cases still complete) or register the SP in `Connect-IPPSSession` using the 3 PowerShell lines above.
+4. **`UC-11` (`otel_probe.py`) returns `HTTP 403` or `enabled: false`**: Confirm Agent 365 is activated in M365 Admin Center, at least one E7/Agent 365 license is assigned, and `Agent365.Observability.OtelWrite` consent was granted.
+5. **`UC-06` or `UC-14` returns `HTTP 403` / `404`**: The tenant lacks Entra ID Governance / M365 E7 licensing for Lifecycle Workflows or Entitlement Management (document as a licensing prerequisite finding in `evidence.md`).
+6. **`deploy_baseline_policies.py --apply` or `--deploy-gaps` returns `HTTP 403`**: The app was bootstrapped in read-only mode. Upgrade once with `python3 bootstrap_app.py --with-write --reuse-existing` (add `--browser-consent` if split-duty).
+7. **`deploy_baseline_policies.py --delete` returns `HTTP 400` (`InvalidDeleteEntitlementHasGrants`)**: If you just ran `--unassign-agent`, Entra's async removal queue takes ~3 minutes to finish revoking the grant. Wait 3 minutes and re-run `python3 deploy_baseline_policies.py --delete`.
 
 ## Companion guide
 
