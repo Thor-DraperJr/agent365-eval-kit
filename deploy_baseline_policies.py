@@ -10,7 +10,7 @@ Templates deployed (all prefixed 'A365-PoV-'):
   3. Lifecycle Workflow 1 (draft): A365-PoV-LW-01: Agent Sponsor Leaves - Transfer Accountability (3 native tasks)
   4. Lifecycle Workflow 2 (draft): A365-PoV-LW-02: Agent Sponsor Moves - Reconfirm Accountability (2 native tasks)
   5. Entitlement Catalog:          A365-PoV Agent Governance
-  6. Access Package 1 (90d):       A365-PoV-AP-01: Agent Standard Access (90d)  [+ Assignment Policy if --approver-user-id]
+  6. Access Package 1 (90d):       AI-AP01-Std-90d: Agent Standard Access (90d)  [+ Assignment Policy if --approver-user-id]
   7. Access Package 2 (24h JIT):   A365-PoV-AP-02: Agent Elevated Access (24h JIT) [+ Assignment Policy if --approver-user-id]
 
 Microsoft Learn references:
@@ -27,13 +27,16 @@ import time
 import requests
 from graph_auth import get_graph_token
 
-CA_HIGH_NAME = "A365-PoV-CA-01: Block high-risk agent identities"
-CA_MED_NAME = "A365-PoV-CA-02: Block medium or high-risk pilot agents"
-LW_LEAVER_NAME = "A365-PoV-LW-01: Agent Sponsor Leaves - Transfer Accountability"
-LW_MOVER_NAME = "A365-PoV-LW-02: Agent Sponsor Moves - Reconfirm Accountability"
-CAT_NAME = "A365-PoV Agent Governance"
-AP_STD_NAME = "A365-PoV-AP-01: Agent Standard Access (90d)"
-AP_JIT_NAME = "A365-PoV-AP-02: Agent Elevated Access (24h JIT)"
+CA_HIGH_NAME = "AI-CA01-HighRisk"
+CA_MED_NAME = "AI-CA02-MedHighRisk"
+LW_LEAVER_NAME = "AI-LW01-SponsorLeaver"
+LW_MOVER_NAME = "AI-LW02-SponsorMover"
+CAT_NAME = "AI-Agents"
+AP_STD_NAME = "AI-AP01-Std-90d"
+AP_JIT_NAME = "AI-AP02-JIT-24h"
+MCP_POL_NAME = "AI-MCP01-Policy"
+TLS_POL_NAME = "AI-TLS01-MCP"
+GSA_PROF_NAME = "AI-GSA01-MCP"
 
 
 def req(method: str, url: str, headers: dict, body: dict | None = None) -> tuple[int, dict | str]:
@@ -67,7 +70,7 @@ def auto_detect_approver_id(headers: dict) -> str | None:
     return None
 
 
-def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | None = None, pilot_targets: list[str] | None = None, pilot_department: str = "A365-PoV-Scope") -> None:
+def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | None = None, pilot_targets: list[str] | None = None, pilot_department: str = "AI-Pilot") -> None:
     targets = pilot_targets or ["All"]
     approver = approver_user_id or (auto_detect_approver_id(headers) if apply else None)
     try:
@@ -75,6 +78,7 @@ def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | 
         deploy_ca_policy(headers, CA_MED_NAME, "high,medium", targets, apply=apply)
         deploy_lifecycle_workflows(headers, pilot_department, apply=apply)
         deploy_access_packages(headers, approver, apply=apply)
+        deploy_gsa_mcp_templates(headers, apply=apply)
     except RuntimeError as exc:
         if "HTTP 403" in str(exc):
             raise SystemExit(
@@ -282,6 +286,77 @@ def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, durati
     print(f"[CREATE] Assignment Policy ({duration_days}d expiry): {policy_name} (id={resp.get('id')})")
 
 
+
+def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
+    """Deploy non-disruptive GSA MCP Firewall templates (default allow/bypass, profile disabled)."""
+    st_m, dm = req("GET", "https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", headers)
+    if st_m in (403, 404):
+        print(f"[SKIP]   GSA MCP Firewall API unavailable on this tenant (HTTP {st_m}); skipping AI-MCP01/TLS01/GSA01.")
+        return
+    if st_m != 200 or not isinstance(dm, dict):
+        print(f"[WARN]   GET networkAccess/mcpPolicies returned HTTP {st_m}; skipping GSA MCP templates.")
+        return
+
+    existing_mcp = [x for x in dm.get("value", []) if x.get("name") == MCP_POL_NAME]
+    if existing_mcp:
+        print(f"[SKIP]   GSA MCP Policy exists: {MCP_POL_NAME} (id={existing_mcp[0]['id']})")
+    elif not apply:
+        print(f"[DRYRUN] Would create GSA MCP Policy (defaultAction=allow): {MCP_POL_NAME}")
+    else:
+        st, data = req(
+            "POST",
+            "https://graph.microsoft.com/beta/networkAccess/mcpPolicies",
+            headers,
+            {"name": MCP_POL_NAME, "description": "Non-disruptive starter GSA MCP firewall policy (default allow; add block rules for pilot tools).", "settings": {"defaultAction": "allow"}},
+        )
+        if st >= 300:
+            print(f"[WARN]   Create GSA MCP Policy failed (HTTP {st}): {str(data)[:220]}")
+        else:
+            print(f"[CREATE] GSA MCP Policy (defaultAction=allow): {MCP_POL_NAME} (id={data.get('id')})")
+
+    st_t, dt = req("GET", "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", headers)
+    if st_t == 200 and isinstance(dt, dict):
+        existing_tls = [x for x in dt.get("value", []) if x.get("name") == TLS_POL_NAME]
+        if existing_tls:
+            print(f"[SKIP]   GSA TLS Policy exists: {TLS_POL_NAME} (id={existing_tls[0]['id']})")
+        elif not apply:
+            print(f"[DRYRUN] Would create GSA TLS Inspection Policy (defaultAction=bypass): {TLS_POL_NAME}")
+        else:
+            st, data = req(
+                "POST",
+                "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies",
+                headers,
+                {"name": TLS_POL_NAME, "description": "Non-disruptive starter GSA TLS inspection policy (default bypass; add pilot MCP hosts).", "settings": {"defaultAction": "bypass"}},
+            )
+            if st >= 300:
+                print(f"[WARN]   Create GSA TLS Policy failed (HTTP {st}): {str(data)[:220]}")
+            else:
+                print(f"[CREATE] GSA TLS Inspection Policy (defaultAction=bypass): {TLS_POL_NAME} (id={data.get('id')})")
+
+    st_p, dp_data = req("GET", "https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,priority,state", headers)
+    if st_p == 200 and isinstance(dp_data, dict):
+        profs = dp_data.get("value", [])
+        existing_prof = [x for x in profs if x.get("name") == GSA_PROF_NAME]
+        if existing_prof:
+            print(f"[SKIP]   GSA Filtering Profile exists: {GSA_PROF_NAME} (id={existing_prof[0]['id']}, state={existing_prof[0].get('state')})")
+        elif not apply:
+            print(f"[DRYRUN] Would create GSA Filtering Profile (disabled): {GSA_PROF_NAME}")
+        else:
+            used_prios = {x.get("priority") for x in profs if isinstance(x.get("priority"), int)}
+            prio = 500
+            while prio in used_prios:
+                prio += 1
+            st, data = req(
+                "POST",
+                "https://graph.microsoft.com/beta/networkAccess/filteringProfiles",
+                headers,
+                {"name": GSA_PROF_NAME, "description": "Non-disruptive starter GSA MCP pilot profile (disabled; link AI-MCP01-Policy and AI-TLS01-MCP in Entra GSA).", "state": "disabled", "priority": prio},
+            )
+            if st >= 300:
+                print(f"[WARN]   Create GSA Filtering Profile failed (HTTP {st}): {str(data)[:220]}")
+            else:
+                print(f"[CREATE] GSA Filtering Profile (disabled, priority={prio}): {GSA_PROF_NAME} (id={data.get('id')})")
+
 def deploy_access_packages(headers: dict, approver_user_id: str | None, apply: bool) -> None:
     cats = find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs?$select=id,displayName", CAT_NAME, headers)
     cat_id = cats[0]["id"] if cats else None
@@ -423,16 +498,28 @@ def delete_all(headers: dict) -> None:
     for cat in find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs?$select=id,displayName", CAT_NAME, headers):
         st, _ = req("DELETE", f"https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs/{cat['id']}", headers)
         print(f"[DELETE] Entitlement Catalog {CAT_NAME} -> HTTP {st}")
+    for ep, target_name, label in [
+        ("https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name", GSA_PROF_NAME, "GSA Filtering Profile"),
+        ("https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", MCP_POL_NAME, "GSA MCP Policy"),
+        ("https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", TLS_POL_NAME, "GSA TLS Policy"),
+    ]:
+        st_g, dg = req("GET", ep, headers)
+        if st_g == 200 and isinstance(dg, dict):
+            base = ep.split("?")[0]
+            for item in dg.get("value", []):
+                if item.get("name") == target_name:
+                    st_d, _ = req("DELETE", f"{base}/{item['id']}", headers)
+                    print(f"[DELETE] {label} {target_name} -> HTTP {st_d}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Deploy or remove non-disruptive Agent 365 PoV governance templates.")
     parser.add_argument("--apply", action="store_true", help="Create starter templates (default is dry-run)")
     parser.add_argument("--delete", action="store_true", help="Delete all A365-PoV templates cleanly")
-    parser.add_argument("--assign-agent", help="Assign a pilot agentIdentity object ID to A365-PoV-AP-01 and verify Delivered")
-    parser.add_argument("--unassign-agent", help="Remove a pilot agentIdentity object ID from A365-PoV-AP-01 and verify removed")
+    parser.add_argument("--assign-agent", help="Assign a pilot agentIdentity object ID to AI-AP01-Std-90d and verify Delivered")
+    parser.add_argument("--unassign-agent", help="Remove a pilot agentIdentity object ID from AI-AP01-Std-90d and verify removed")
     parser.add_argument("--pilot-agent-ids", help="Comma-separated pilot agentIdentity object IDs for CA-02 (defaults to All)")
-    parser.add_argument("--pilot-department", default="A365-PoV-Scope", help="Department scope filter for starter Lifecycle Workflows")
+    parser.add_argument("--pilot-department", default="AI-Pilot", help="Department scope filter for starter Lifecycle Workflows")
     parser.add_argument("--approver-user-id", help="Optional Entra User Object ID to also create requestable Assignment Policies on both Access Packages")
     args = parser.parse_args()
 
@@ -462,7 +549,7 @@ def main() -> None:
         print("\nDRY RUN complete. Re-run with --apply to deploy (all CA policies are report-only; workflows start in draft).")
     else:
         print("\nNon-disruptive PoV templates deployed. Next:")
-        print("  1. Assign a pilot agent to A365-PoV-AP-01 / A365-PoV-AP-02 (via CLI or https://myaccess.microsoft.com).")
+        print("  1. Assign a pilot agent to AI-AP01-Std-90d / AI-AP02-JIT-24h (via CLI or https://myaccess.microsoft.com).")
         print("  2. Optional portal step: Enable Agent ID Default Inactivity Policy (60d/90d/455d) in Entra > ID Governance > Lifecycle Policies > Agent ID.")
         print("  3. Re-run 'python3 eval_a365.py --probe-otel' to confirm updated UC-03/UC-06/UC-14 coverage.")
 

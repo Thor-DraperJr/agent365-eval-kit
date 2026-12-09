@@ -285,7 +285,23 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         rows.append(("UC-11", "OTel eligibility & span routing", "FAIL", f"HTTP {el_st}: {interpret_eligibility(el_st, el_body)}"))
 
     # UC-12: Govern tools & MCP servers
-    rows.append(("UC-12", "Govern tools & MCP servers", "GATEWAY", "Test scoped allow/deny against your MCP gateway endpoint"))
+    if st("UC-12_mcpPolicies") == 200:
+        mcp_pols = vals("UC-12_mcpPolicies")
+        tls_pols = vals("UC-12_tlsInspectionPolicies")
+        fprofs = vals("UC-12_gsaFilteringProfiles")
+        linked_mcp = sum(
+            1 for fp in fprofs
+            if fp.get("state") == "enabled"
+            and any("mcpPolicyLink" in (pl.get("@odata.type") or "") and pl.get("state") == "enabled" for pl in (fp.get("policies") or []))
+        )
+        if linked_mcp > 0:
+            rows.append(("UC-12", "Govern tools & MCP servers", "PASS", f"{len(mcp_pols)} GSA MCP policies, {len(tls_pols)} TLS policies ({linked_mcp} linked & enabled)"))
+        elif len(mcp_pols) > 0:
+            rows.append(("UC-12", "Govern tools & MCP servers", "READY", f"{len(mcp_pols)} GSA MCP policies, {len(tls_pols)} TLS policies (0 linked in enabled profile)"))
+        else:
+            rows.append(("UC-12", "Govern tools & MCP servers", "GAP", "0 GSA MCP firewall policies; run deploy_baseline_policies.py"))
+    else:
+        rows.append(("UC-12", "Govern tools & MCP servers", "GATEWAY", f"GSA MCP API HTTP {st('UC-12_mcpPolicies')}; test scoped allow/deny in MCP gateway"))
 
     # UC-13: Agent Map / blast radius
     rows.append(("UC-13", "Agent Map / blast radius", "PORTAL UI", "Verify in Defender/Entra Agent Map (no public Graph API yet)"))
@@ -400,10 +416,11 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         "",
         "Deploy the starter governance templates in safe report-only/draft mode so pilot agents can be evaluated immediately without changing existing production policies:",
         "",
-        "1. **Agent Conditional Access (Report-Only: `A365-PoV-CA-01`, `A365-PoV-CA-02`)**: Targets `agentIdentity` workloads on `agentIdRiskLevels` (`high` and `high,medium`) with `block` in `enabledForReportingButNotEnforced`. Source: [Target agent identities in Conditional Access](https://learn.microsoft.com/en-us/entra/identity/conditional-access/howto-target-agent-identities).",
-        "2. **Sponsor Continuity Lifecycle Workflows (Draft: `A365-PoV-LW-01` Leaver, `A365-PoV-LW-02` Mover)**: Automates manager sponsorship transfer and manager/cosponsor notifications when a human sponsor leaves or changes role. Source: [Agent identity sponsor tasks in Lifecycle Workflows](https://learn.microsoft.com/en-us/entra/id-governance/agent-sponsor-tasks).",
+        "1. **Agent Conditional Access (Report-Only: `AI-CA01-HighRisk`, `AI-CA02-MedHighRisk`)**: Targets `agentIdentity` workloads on `agentIdRiskLevels` (`high` and `high,medium`) with `block` in `enabledForReportingButNotEnforced`. Source: [Target agent identities in Conditional Access](https://learn.microsoft.com/en-us/entra/identity/conditional-access/howto-target-agent-identities).",
+        "2. **Sponsor Continuity Lifecycle Workflows (Draft: `AI-LW01-SponsorLeaver`, `AI-LW02-SponsorMover`)**: Automates manager sponsorship transfer and manager/cosponsor notifications when a human sponsor leaves or changes role. Source: [Agent identity sponsor tasks in Lifecycle Workflows](https://learn.microsoft.com/en-us/entra/id-governance/agent-sponsor-tasks).",
         "3. **Agent Inactivity & Minimum Sponsor Policy (Portal)**: Enable the built-in Default Inactivity Policy (`60d` notify -> `90d` disable -> `455d` delete) and custom minimum-sponsor rules in `Entra > ID Governance > Lifecycle Policies > Agent ID`. Sources: [Default inactivity policy](https://learn.microsoft.com/en-us/entra/id-governance/agent-default-inactivity-policy), [Agent ID lifecycle policies](https://learn.microsoft.com/en-us/entra/id-governance/agent-lifecycle-policies).",
-        "4. **2-Tier Agent Access Packages (`A365-PoV-AP-01` 90d Standard, `A365-PoV-AP-02` 24h Elevated JIT)**: Dedicated agent catalog (separate from human App/SharePoint packages) for time-bound, sponsor-approved group, API permission, and directory role assignments. Source: [Access packages for agent identities](https://learn.microsoft.com/en-us/entra/agent-id/agent-access-packages).",
+        "4. **2-Tier Agent Access Packages (`AI-AP01-Std-90d`, `AI-AP02-JIT-24h` in `AI-Agents` catalog)**: Dedicated agent catalog (separate from human App/SharePoint packages) for time-bound, sponsor-approved group, API permission, and directory role assignments. Source: [Access packages for agent identities](https://learn.microsoft.com/en-us/entra/agent-id/agent-access-packages).",
+        "5. **GSA MCP Firewall (`AI-MCP01-Policy`, `AI-TLS01-MCP`, `AI-GSA01-MCP`)**: Non-disruptive starter MCP firewall, TLS inspection (default bypass), and disabled GSA filtering profile for pilot MCP server/tool governance. Source: [Configure Global Secure Access MCP firewall](https://learn.microsoft.com/en-us/entra/global-secure-access/how-to-configure-mcp-firewall).",
         "",
         "### Deployment & Validation Commands",
         "",
@@ -444,6 +461,9 @@ def main() -> None:
         "UC-06_lifecycleWorkflows": call("GET", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,category,isEnabled", h),
         "UC-14_accessPackages": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName,description", h),
         "UC-17_intuneDevices": call("GET", "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState", h),
+        "UC-12_mcpPolicies": call("GET", "https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name,settings", h),
+        "UC-12_tlsInspectionPolicies": call("GET", "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name,settings", h),
+        "UC-12_gsaFilteringProfiles": call("GET", "https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,state&$expand=policies", h),
         "UC-17_gsaProfiles": call("GET", "https://graph.microsoft.com/beta/networkAccess/forwardingProfiles?$select=name,state,trafficForwardingType", h),
         "UC-20_ediscoveryCases": call("GET", "https://graph.microsoft.com/v1.0/security/cases/ediscoveryCases?$select=id,displayName,status", h),
     }
@@ -511,7 +531,7 @@ def main() -> None:
     print(f"JSON evidence : {out_path}")
     print(f"Executive PoV : {md_path}")
 
-    gap_ucs = {r[0] for r in rows if r[2] in ("GAP", "READY") and r[0] in ("UC-03", "UC-06", "UC-14")}
+    gap_ucs = {r[0] for r in rows if r[2] in ("GAP", "READY") and r[0] in ("UC-03", "UC-06", "UC-12", "UC-14")}
     if args.deploy_gaps:
         if gap_ucs:
             print(f"\nDeploying non-disruptive PoV templates for detected gaps ({', '.join(sorted(gap_ucs))})...")
