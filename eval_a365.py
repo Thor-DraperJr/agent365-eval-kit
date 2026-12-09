@@ -373,7 +373,7 @@ UC_WHY = {
     "UC-06": "Automates sponsor offboarding and role-change handoffs (AI-LW01-SponsorLeaver, AI-LW02-SponsorMover) and audit trails so departing employees never leave orphaned agents behind.",
     "UC-07": "Separates code-first container blueprints from low-code Studio/Foundry agents so security teams can apply different review gates by origin.",
     "UC-08": "Tracks Intune endpoint compliance alongside agent activity so unmanaged or non-compliant devices do not become shadow AI launchpads.",
-    "UC-09": "Audits /owners and /sponsors on every agent so legacy or migration-created agents with missing accountability are surfaced and backfilled.",
+    "UC-09": "Audits both /owners (technical identity control) and /sponsors (business accountability, leaver transfers, and access requests) so neither role is left empty on existing or migrated agents.",
     "UC-10": "Proves certificate-backed RS256 client_assertion authentication with zero static client secrets that could be leaked in code or CI logs.",
     "UC-11": "Verifies live OpenTelemetry ingestion into Defender (flashpoint), Sentinel (sentinel), and Purview (esp) so agent reasoning and tool calls are observable end to end.",
     "UC-12": "Enforces network-layer MCP server and per-tool allow/block controls via Global Secure Access MCP Firewall (AI-MCP01-Policy, AI-TLS01-MCP, AI-GSA01-MCP).",
