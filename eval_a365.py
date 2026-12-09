@@ -191,7 +191,9 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         if ag_ca == 0:
             rows.append(("UC-03", "Agent Conditional Access", "GAP", f"0 agent CA policies (out of {tot_ca} total); run deploy_baseline_policies.py"))
         elif ag_en == 0:
-            rows.append(("UC-03", "Agent Conditional Access", "READY", f"{ag_ca} agent CA policies ({ag_ro} report-only, 0 enforced) of {tot_ca} total"))
+            ro_s = report.get("caReportOnlySummary") or {}
+            ro_note = f"; {ro_s.get('totalWouldBlock', 0)} reportOnlyFailure in last {ro_s.get('signInsSampled', 0)} SP sign-ins" if ro_s.get("signInsSampled") else ""
+            rows.append(("UC-03", "Agent Conditional Access", "READY", f"{ag_ca} agent CA policies ({ag_ro} report-only, 0 enforced) of {tot_ca} total{ro_note}"))
         else:
             rows.append(("UC-03", "Agent Conditional Access", "PASS", f"{ag_ca} agent CA policies ({ag_en} enforced, {ag_ro} report-only) of {tot_ca} total"))
     else:
@@ -491,6 +493,7 @@ def main() -> None:
         "UC-01_agentIdentities": call("GET", "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime", h),
         "UC-01_agentBlueprints": call("GET", "https://graph.microsoft.com/beta/applications/microsoft.graph.agentIdentityBlueprint?$select=id,displayName,appId", h),
         "UC-03_conditionalAccess": call("GET", "https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName,state,conditions", h),
+        "UC-03_caReportOnlySignIns": call("GET", "https://graph.microsoft.com/beta/auditLogs/signIns?$filter=signInEventTypes/any(t:t eq 'servicePrincipal')&$top=50&$select=id,appDisplayName,servicePrincipalName,createdDateTime,appliedConditionalAccessPolicies", h),
         "UC-04_defenderHunting": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AlertInfo | where Timestamp > ago(30d) | summarize AlertCount=count() by Title, ServiceSource, Severity, Category | top 8 by AlertCount desc"}),
         "UC-04_agentsInfoPlatforms": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | summarize Agents=count(), WithEntraId=countif(isnotempty(EntraAgentID)), WithMcp=countif(isnotnull(McpServers) and tostring(McpServers) != '[]') by Platform | top 8 by Agents desc"}),
         "UC-04_agentsInfoRisks": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | mv-expand r = RiskIndicators | extend rj = parse_json(tostring(r)) | where isnotempty(tostring(rj['title'])) | summarize Count=count() by RiskTitle=tostring(rj['title']), Severity=tostring(rj['severity']), IsBlastRadius=tostring(rj['isBlastRadius']), IsExposure=tostring(rj['isExposure']) | top 10 by Count desc"}),
@@ -512,6 +515,29 @@ def main() -> None:
     if report["UC-01_agentIdentities"]["status"] == 200:
         ag_list = (report["UC-01_agentIdentities"].get("body") or {}).get("value", [])
         report["agentRiskAudit"] = audit_agents(ag_list, h)
+
+    # UC-03 report-only CA impact summary from last 50 servicePrincipal sign-ins
+    ro_summary = {"signInsSampled": 0, "totalWouldBlock": 0, "policies": []}
+    if report["UC-03_caReportOnlySignIns"].get("status") == 200:
+        signins = (report["UC-03_caReportOnlySignIns"].get("body") or {}).get("value", [])
+        ro_summary["signInsSampled"] = len(signins)
+        agg = {}
+        for s in signins:
+            for cap in (s.get("appliedConditionalAccessPolicies") or []):
+                res = cap.get("result") or ""
+                if not res.startswith("reportOnly"):
+                    continue
+                name = cap.get("displayName") or cap.get("id") or "Unnamed"
+                rec = agg.setdefault(name, {"displayName": name, "wouldBlock": 0, "wouldPass": 0, "notApplied": 0})
+                if res == "reportOnlyFailure":
+                    rec["wouldBlock"] += 1
+                    ro_summary["totalWouldBlock"] += 1
+                elif res == "reportOnlySuccess":
+                    rec["wouldPass"] += 1
+                else:
+                    rec["notApplied"] += 1
+        ro_summary["policies"] = sorted(agg.values(), key=lambda x: (-x["wouldBlock"], -x["wouldPass"], x["displayName"]))[:10]
+    report["caReportOnlySummary"] = ro_summary
 
     if report["UC-03_conditionalAccess"]["status"] == 200:
         ca_list = (report["UC-03_conditionalAccess"].get("body") or {}).get("value", [])

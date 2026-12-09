@@ -132,6 +132,58 @@ def render_html(
     </section>"""
 
 
+
+    # Pre-Enforcement Readiness (Safe to Turn On?) card for Day-1 onboarding
+    ai_risks_all = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", [])
+    dormant_cnt = sum(int(r.get("Count", 0)) for r in ai_risks_all if "dormant" in str(r.get("RiskTitle", "")).lower())
+    custom_bp = len((report.get("UC-01_agentBlueprints", {}).get("body") or {}).get("value", []))
+    ro_sum = report.get("caReportOnlySummary") or {}
+    ro_pols = ro_sum.get("policies") or []
+    ro_wb = ro_sum.get("totalWouldBlock", 0)
+    ro_sampled = ro_sum.get("signInsSampled", 0)
+    ai_ca_lines = [p for p in ro_pols if p["displayName"].startswith("AI-") or p["wouldBlock"] > 0][:5]
+    ro_detail = "; ".join(
+        f"{p['displayName']}: {p['wouldBlock']} would-block / {p['notApplied']} not-applied"
+        for p in ai_ca_lines
+    ) or f"{ro_wb} would-block across {ro_sampled} sampled service-principal sign-ins"
+    min_sp_status = "SAFE TO ENABLE" if ms == 0 else f"BACKFILL FIRST ({ms} sponsorless)"
+    min_sp_cls = "pass" if ms == 0 else "gap"
+    inact_cls = "ready" if (dormant_cnt > 0 or mo > 0) else "pass"
+    ca_cls = "pass" if ro_wb == 0 else "ready"
+    readiness_html = f"""
+    <section class="card">
+      <h2>Pre-Enforcement Readiness (Before Moving Policies to Enforced)</h2>
+      <table>
+        <thead><tr><th>Tenant Policy</th><th>Mode</th><th>Readiness</th><th>Live Pre-Audit Evidence</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Agent Conditional Access (AI-CA01 / AI-CA02)</strong></td>
+            <td>Report-Only</td>
+            <td><span class="pill {ca_cls}">{'0 WOULD-BLOCK' if ro_wb == 0 else f'{ro_wb} WOULD-BLOCK'}</span></td>
+            <td>Sampled last {ro_sampled} service-principal sign-ins: {_esc(ro_detail)}.</td>
+          </tr>
+          <tr>
+            <td><strong>Default Inactivity Policy (60d / 90d / 455d)</strong></td>
+            <td>Binary Toggle</td>
+            <td><span class="pill {inact_cls}">{'REVIEW DORMANT' if dormant_cnt else 'SAFE TO ENABLE'}</span></td>
+            <td><strong>{dormant_cnt}</strong> dormant agents in Defender <code>AgentsInfo</code>; <strong>{mo}</strong> ownerless agents; <strong>{gc}/{total_agents}</strong> covered by M365 group cosponsor.</td>
+          </tr>
+          <tr>
+            <td><strong>Minimum Sponsor Requirement</strong></td>
+            <td>Binary Toggle</td>
+            <td><span class="pill {min_sp_cls}">{_esc(min_sp_status)}</span></td>
+            <td><strong>{ms}</strong> sponsorless agents of {total_agents} audited (run <code>bulk_assign_owners.py</code> before enabling if &gt; 0).</td>
+          </tr>
+          <tr>
+            <td><strong>Restrict Blueprint Creation (Users = No)</strong></td>
+            <td>Binary Toggle</td>
+            <td><span class="pill ready">ASSIGN PIM ROLE</span></td>
+            <td><strong>{custom_bp}</strong> agent blueprints registered; assign <code>Agent ID Developer</code> via PIM to Foundry/code-first devs before restricting self-service.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>"""
+
     # Compact technical Defender AgentsInfo + Top Alerts snippet card
     def_html = ""
     ai_plat = (report.get("UC-04_agentsInfoPlatforms", {}).get("body") or {}).get("results", [])
@@ -259,6 +311,7 @@ def render_html(
   {delta_html}
   {gaps_html}
   {story_cards}
+  {readiness_html}
   {def_html}
   <section class="card">
     <h2>Full Evaluation Scorecard</h2>
