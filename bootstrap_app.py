@@ -31,7 +31,14 @@ def run_az(args: list[str], *, check: bool = True) -> subprocess.CompletedProces
     cmd = [AZ_BIN, *args]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if check and proc.returncode != 0:
-        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}")
+        err = proc.stderr.strip()
+        if any(k in err.lower() for k in ("authorization_requestdenied", "insufficient privileges", "forbidden", "403", "access is denied")):
+            print("\n[NO PERMISSION] Your Entra account cannot register applications or grant admin consent.")
+            print("IAM Handoff (no Global Administrator required):")
+            print("  1. Register app: Cloud Application Administrator or Application Administrator runs `python3 bootstrap_app.py --browser-consent`")
+            print("  2. Approve consent: Privileged Role Administrator (15-min PIM) opens the generated consent link and clicks Accept")
+            print("  3. Optional UC-20: Privileged Role Administrator assigns Compliance Administrator to the app service principal")
+        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{err}")
     return proc
 
 
