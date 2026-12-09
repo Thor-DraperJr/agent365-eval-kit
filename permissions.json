@@ -15,7 +15,8 @@
     "SecurityIncident.Read.All",
     "SensitivityLabels.Read.All",
     "AuditLogsQuery.Read.All",
-    "eDiscovery.Read.All"
+    "eDiscovery.Read.All",
+    "User.Read.All"
   ],
   "optional_write_roles": [
     "AgentIdentity.ReadWrite.All",

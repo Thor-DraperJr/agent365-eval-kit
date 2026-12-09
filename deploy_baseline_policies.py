@@ -332,6 +332,75 @@ def deploy_access_packages(headers: dict, approver_user_id: str | None, apply: b
             ensure_assignment_policy(headers, ap_id, pol_name, days, approver_user_id, apply)
 
 
+
+def assign_agent(headers: dict, agent_id: str, package_name: str = AP_STD_NAME) -> str:
+    pkgs = find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", package_name, headers)
+    if not pkgs:
+        raise RuntimeError(f"Access package '{package_name}' not found. Run deploy_baseline_policies.py --apply first.")
+    ap_id = pkgs[0]["id"]
+    st, pols = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap_id}'", headers)
+    if st != 200 or not isinstance(pols, dict) or not pols.get("value"):
+        raise RuntimeError(f"No assignment policy found on '{package_name}' (HTTP {st}).")
+    pol_id = pols["value"][0]["id"]
+    body = {
+        "requestType": "AdminAdd",
+        "accessPackageAssignment": {
+            "targetId": agent_id,
+            "assignmentPolicyId": pol_id,
+            "accessPackageId": ap_id,
+        },
+    }
+    st, resp = req("POST", "https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentRequests", headers, body)
+    if st >= 300:
+        raise RuntimeError(f"AdminAdd failed (HTTP {st}): {resp}")
+    req_id = resp.get("id") if isinstance(resp, dict) else ""
+    print(f"[ASSIGN] Submitted AdminAdd for agent {agent_id} -> {package_name} (requestId={req_id})")
+    for attempt in range(24):
+        time.sleep(5)
+        st_q, rq = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentRequests/{req_id}", headers)
+        rstate = rq.get("requestState") if isinstance(rq, dict) else ""
+        if rstate in ("Denied", "DeliveryFailed", "Canceled"):
+            raise RuntimeError(f"Assignment request ended in {rstate}: {rq.get('requestStatus')}")
+        st_c, chk = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignments?$filter=accessPackageId eq '{ap_id}'", headers)
+        if st_c == 200 and isinstance(chk, dict):
+            for a in chk.get("value", []):
+                if a.get("targetId") == agent_id and a.get("assignmentState") == "Delivered":
+                    print(f"[ASSIGN] Verified Delivered ({(attempt + 1) * 5}s): assignmentId={a['id']} (status={a.get('assignmentStatus')})")
+                    return a["id"]
+    print("[WARN]   Assignment request submitted; delivery still in progress in Entra.")
+    return ""
+
+
+def unassign_agent(headers: dict, agent_id: str, package_name: str = AP_STD_NAME) -> None:
+    pkgs = find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", package_name, headers)
+    if not pkgs:
+        print(f"[SKIP]   Access package '{package_name}' not found.")
+        return
+    ap_id = pkgs[0]["id"]
+    st, chk = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignments?$filter=accessPackageId eq '{ap_id}'", headers)
+    matches = [a for a in (chk.get("value", []) if isinstance(chk, dict) else []) if a.get("targetId") == agent_id and a.get("assignmentState") == "Delivered"]
+    if not matches:
+        print(f"[SKIP]   No active Delivered assignment found for agent {agent_id} on {package_name}.")
+        return
+    for a in matches:
+        st_r, resp = req(
+            "POST",
+            "https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentRequests",
+            headers,
+            {"requestType": "AdminRemove", "accessPackageAssignment": {"id": a["id"]}},
+        )
+        if st_r >= 300:
+            raise RuntimeError(f"AdminRemove failed (HTTP {st_r}): {resp}")
+        print(f"[REMOVE] Submitted AdminRemove for assignmentId={a['id']} -> HTTP {st_r}")
+    for _ in range(18):
+        time.sleep(5)
+        st_c, chk2 = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignments?$filter=accessPackageId eq '{ap_id}'", headers)
+        still = [a for a in (chk2.get("value", []) if isinstance(chk2, dict) else []) if a.get("targetId") == agent_id and a.get("assignmentState") == "Delivered"]
+        if not still:
+            print(f"[REMOVE] Verified removed: 0 active assignments remain for agent {agent_id} on {package_name}")
+            return
+    print("[WARN]   Removal request submitted; revocation still settling in Entra.")
+
 def delete_all(headers: dict) -> None:
     for ca_name in (CA_HIGH_NAME, CA_MED_NAME):
         for p in find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName", ca_name, headers):
@@ -360,6 +429,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Deploy or remove non-disruptive Agent 365 PoV governance templates.")
     parser.add_argument("--apply", action="store_true", help="Create starter templates (default is dry-run)")
     parser.add_argument("--delete", action="store_true", help="Delete all A365-PoV templates cleanly")
+    parser.add_argument("--assign-agent", help="Assign a pilot agentIdentity object ID to A365-PoV-AP-01 and verify Delivered")
+    parser.add_argument("--unassign-agent", help="Remove a pilot agentIdentity object ID from A365-PoV-AP-01 and verify removed")
     parser.add_argument("--pilot-agent-ids", help="Comma-separated pilot agentIdentity object IDs for CA-02 (defaults to All)")
     parser.add_argument("--pilot-department", default="A365-PoV-Scope", help="Department scope filter for starter Lifecycle Workflows")
     parser.add_argument("--approver-user-id", help="Optional Entra User Object ID to also create requestable Assignment Policies on both Access Packages")
@@ -370,6 +441,12 @@ def main() -> None:
 
     if args.delete:
         delete_all(headers)
+        return
+    if args.assign_agent:
+        assign_agent(headers, args.assign_agent)
+        return
+    if args.unassign_agent:
+        unassign_agent(headers, args.unassign_agent)
         return
 
     pilot_targets = [x.strip() for x in args.pilot_agent_ids.split(",") if x.strip()] if args.pilot_agent_ids else ["All"]
