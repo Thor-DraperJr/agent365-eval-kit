@@ -420,6 +420,7 @@ def main() -> None:
     parser.add_argument("--out", default="a365-eval-report.json", help="Path to write raw JSON evidence report")
     parser.add_argument("--md", help="Path to write readable Markdown PoV brief (defaults to <out-stem>.md)")
     parser.add_argument("--probe-otel", action="store_true", help="Also submit one synthetic UC-11 OTLP span to verify Defender/Sentinel/Purview sink routing")
+    parser.add_argument("--deploy-gaps", action="store_true", help="If UC-03/UC-06/UC-14 templates are missing, deploy them non-disruptively (report-only/draft)")
     args = parser.parse_args()
 
     load_dotenv()
@@ -515,7 +516,7 @@ def main() -> None:
         if gap_ucs:
             print(f"\nDeploying non-disruptive PoV templates for detected gaps ({', '.join(sorted(gap_ucs))})...")
             from deploy_baseline_policies import deploy_templates
-            deploy_templates(headers, apply=True)
+            deploy_templates(h, apply=True)
         else:
             print("\nNo UC-03/UC-06/UC-14 template gaps detected; nothing to deploy.")
     elif gap_ucs:
