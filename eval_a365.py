@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Run read-only programmatic checks across all 20 Microsoft Agent 365 use cases (UC-01..UC-20).
+"""Institutional Microsoft Agent 365 Proof-of-Value (PoV) baseline evaluator (UC-01..UC-20).
 
-Produces:
-  1. A readable UC-01..UC-20 executive scorecard in the terminal.
-  2. Raw JSON evidence (--out evidence.json) for audit/CI archival.
-  3. A clean Markdown summary (--md evidence.md) ready to share in a PoC brief or email.
+Strictly read-only by default. Surfaces real tenant risk findings rather than passive HTTP 200 counts:
+  - Agent blast-radius audit (high-risk Graph permissions assigned to agent identities)
+  - True Conditional Access coverage for Agent Identities (conditions.clientApplications)
+  - Ownerless / sponsorless agent breakdown by origin (Copilot Studio, Foundry, Security Copilot, Custom)
+  - Lifecycle Workflows + JIT Access Package coverage
+  - Optional --probe-otel synthetic span routing check (Defender / Sentinel / Purview)
+
+Outputs:
+  1. Readable UC-01..UC-20 terminal scorecard + top risk findings.
+  2. Raw JSON evidence (--out evidence.json).
+  3. Executive PoV brief (--md evidence.md) ready for CISO / Risk Committee review.
 """
 import argparse
 import datetime as dt
@@ -21,6 +28,20 @@ from otel_probe import (
     interpret_trace_response,
 )
 
+HIGH_RISK_ROLE_KEYWORDS = (
+    "Mail.ReadWrite",
+    "Mail.Send",
+    "Files.ReadWrite",
+    "Sites.ReadWrite",
+    "Sites.FullControl",
+    "Directory.ReadWrite",
+    "RoleManagement.ReadWrite",
+    "AppRoleAssignment.ReadWrite",
+    "Application.ReadWrite",
+    "Policy.ReadWrite",
+    "User.ReadWrite",
+)
+
 
 def call(method: str, url: str, headers: dict, body: dict | None = None) -> dict:
     r = requests.request(method, url, headers=headers, json=body, timeout=25)
@@ -31,34 +52,95 @@ def call(method: str, url: str, headers: dict, body: dict | None = None) -> dict
     return {"status": r.status_code, "url": url, "body": payload}
 
 
-def audit_owners_and_sponsors(agents: list[dict], headers: dict) -> dict:
-    """Check /owners and /sponsors for each agentIdentity (read-only)."""
-    missing_owner = 0
-    missing_sponsor = 0
+def classify_origin(display_name: str) -> str:
+    dn = (display_name or "").lower()
+    if "copilot studio" in dn:
+        return "Copilot Studio"
+    if "securitycopilot" in dn or "security copilot" in dn:
+        return "Security Copilot"
+    if "foundry" in dn or "ai-project" in dn:
+        return "Azure AI Foundry"
+    return "Custom Blueprint"
+
+
+def get_graph_role_name_map(headers: dict) -> dict[str, str]:
+    res = call("GET", "https://graph.microsoft.com/v1.0/servicePrincipals(appId='00000003-0000-0000-c000-000000000000')?$select=appRoles", headers)
+    if res["status"] != 200 or not isinstance(res["body"], dict):
+        return {}
+    return {r.get("id"): r.get("value") for r in res["body"].get("appRoles", []) if r.get("id") and r.get("value")}
+
+
+def audit_agents(agents: list[dict], headers: dict) -> dict:
+    """Audit /owners, /sponsors, origin, and high-risk Graph appRoleAssignments per agentIdentity."""
+    role_names = get_graph_role_name_map(headers)
+    missing_owner: list[str] = []
+    missing_sponsor: list[str] = []
+    high_risk_agents: list[dict] = []
+    by_origin: dict[str, int] = {}
     errors = 0
+
     for a in agents:
         aid = a.get("id")
+        name = a.get("displayName") or aid or "unknown"
+        origin = classify_origin(name)
+        by_origin[origin] = by_origin.get(origin, 0) + 1
         if not aid:
             continue
+
         r_own = call("GET", f"https://graph.microsoft.com/beta/servicePrincipals/{aid}/owners?$select=id", headers)
         r_spn = call("GET", f"https://graph.microsoft.com/beta/servicePrincipals/{aid}/sponsors?$select=id", headers)
         if r_own["status"] != 200 or r_spn["status"] != 200:
             errors += 1
-            continue
-        if not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
-            missing_owner += 1
-        if not (isinstance(r_spn["body"], dict) and r_spn["body"].get("value")):
-            missing_sponsor += 1
+        else:
+            if not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
+                missing_owner.append(name)
+            if not (isinstance(r_spn["body"], dict) and r_spn["body"].get("value")):
+                missing_sponsor.append(name)
+
+        r_roles = call("GET", f"https://graph.microsoft.com/v1.0/servicePrincipals/{aid}/appRoleAssignments?$select=appRoleId,resourceDisplayName", headers)
+        if r_roles["status"] == 200 and isinstance(r_roles["body"], dict):
+            flagged = []
+            for assign in r_roles["body"].get("value", []):
+                rname = role_names.get(assign.get("appRoleId"), "")
+                if any(k in rname for k in HIGH_RISK_ROLE_KEYWORDS):
+                    flagged.append(rname)
+            if flagged:
+                high_risk_agents.append({"displayName": name, "id": aid, "highRiskRoles": sorted(set(flagged))})
+
     return {
         "total": len(agents),
-        "missing_owner": missing_owner,
-        "missing_sponsor": missing_sponsor,
+        "by_origin": by_origin,
+        "missing_owner_count": len(missing_owner),
+        "missing_sponsor_count": len(missing_sponsor),
+        "missing_owner_sample": missing_owner[:5],
+        "missing_sponsor_sample": missing_sponsor[:5],
+        "high_risk_agents": high_risk_agents,
         "errors": errors,
     }
 
 
+def analyze_agent_ca_coverage(ca_policies: list[dict]) -> dict:
+    """Count CA policies that specifically govern Agent Identities (conditions.clientApplications)."""
+    agent_policies = []
+    for p in ca_policies:
+        cond = p.get("conditions") or {}
+        ca_apps = cond.get("clientApplications") or {}
+        agent_sps = ca_apps.get("includeAgentIdServicePrincipals") or []
+        has_agent_risk = bool(cond.get("agentIdRiskLevels"))
+        if agent_sps or has_agent_risk:
+            agent_policies.append({"displayName": p.get("displayName"), "state": p.get("state")})
+    enforced = sum(1 for x in agent_policies if x["state"] == "enabled")
+    report_only = sum(1 for x in agent_policies if x["state"] == "enabledForReportingButNotEnforced")
+    return {
+        "total_ca_policies": len(ca_policies),
+        "agent_ca_policies": len(agent_policies),
+        "agent_ca_enforced": enforced,
+        "agent_ca_report_only": report_only,
+        "names": [x["displayName"] for x in agent_policies],
+    }
+
+
 def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
-    """Build ordered UC-01..UC-20 rows: (uc_id, control, status, live_finding)."""
     rows: list[tuple[str, str, str, str]] = []
 
     def vals(key: str) -> list[dict]:
@@ -68,37 +150,46 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     def st(key: str) -> int:
         return int(report.get(key, {}).get("status", 0))
 
-    # UC-01: Agent Registry & Blueprints
+    audit = report.get("agentRiskAudit", {})
+    ca_cov = report.get("agentCaCoverage", {})
+
+    # UC-01: Agent Registry, Blueprints & Blast Radius
     if st("UC-01_agentIdentities") == 200 and st("UC-01_agentBlueprints") == 200:
         ag = vals("UC-01_agentIdentities")
         bp = vals("UC-01_agentBlueprints")
-        en = sum(1 for x in ag if x.get("accountEnabled"))
-        rows.append(("UC-01", "Discover agent sprawl", "PASS", f"{len(ag)} identities ({en} enabled), {len(bp)} blueprints"))
+        hr = len(audit.get("high_risk_agents", []))
+        if hr > 0:
+            rows.append(("UC-01", "Discover agent sprawl & risk", "GAP", f"{len(ag)} agents, {len(bp)} blueprints; {hr} hold high-risk Graph write roles"))
+        else:
+            rows.append(("UC-01", "Discover agent sprawl & risk", "PASS", f"{len(ag)} agents, {len(bp)} blueprints; 0 hold high-risk Graph write roles"))
     else:
-        rows.append(("UC-01", "Discover agent sprawl", "FAIL", f"HTTP {st('UC-01_agentIdentities')} / {st('UC-01_agentBlueprints')}"))
+        rows.append(("UC-01", "Discover agent sprawl & risk", "FAIL", f"HTTP {st('UC-01_agentIdentities')} / {st('UC-01_agentBlueprints')}"))
 
     # UC-02: Mandatory human sponsor governance
-    own_audit = report.get("UC-02_09_ownershipAudit", {})
-    if own_audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
-        tot = own_audit.get("total", 0)
-        ms = own_audit.get("missing_sponsor", 0)
+    if audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
+        tot = audit.get("total", 0)
+        ms = audit.get("missing_sponsor_count", 0)
         if ms == 0:
-            rows.append(("UC-02", "Mandatory human sponsor", "PASS", f"{tot}/{tot} agents have sponsors (0 sponsorless)"))
+            rows.append(("UC-02", "Mandatory human sponsor", "PASS", f"{tot}/{tot} agents have sponsors (run pov_controls.py to prove block)"))
         else:
-            rows.append(("UC-02", "Mandatory human sponsor", "ACTION NEEDED", f"{ms}/{tot} agents missing sponsor (run bulk_assign_owners.py)"))
+            rows.append(("UC-02", "Mandatory human sponsor", "GAP", f"{ms}/{tot} agents missing sponsor (run bulk_assign_owners.py)"))
     else:
         rows.append(("UC-02", "Mandatory human sponsor", "FAIL", "Could not audit /sponsors on agent identities"))
 
-    # UC-03: Conditional Access
+    # UC-03: True Agent Conditional Access Coverage
     if st("UC-03_conditionalAccess") == 200:
-        ca = vals("UC-03_conditionalAccess")
-        en = sum(1 for x in ca if x.get("state") == "enabled")
-        ro = sum(1 for x in ca if x.get("state") == "enabledForReportingButNotEnforced")
-        rows.append(("UC-03", "Conditional Access policies", "PASS", f"{len(ca)} policies ({en} enabled, {ro} report-only)"))
-    elif st("UC-03_conditionalAccess") == 403:
-        rows.append(("UC-03", "Conditional Access policies", "ACTION NEEDED", "HTTP 403: Grant Policy.Read.All"))
+        tot_ca = ca_cov.get("total_ca_policies", 0)
+        ag_ca = ca_cov.get("agent_ca_policies", 0)
+        ag_en = ca_cov.get("agent_ca_enforced", 0)
+        ag_ro = ca_cov.get("agent_ca_report_only", 0)
+        if ag_ca == 0:
+            rows.append(("UC-03", "Agent Conditional Access", "GAP", f"0 agent CA policies (out of {tot_ca} total); run deploy_baseline_policies.py"))
+        elif ag_en == 0:
+            rows.append(("UC-03", "Agent Conditional Access", "READY", f"{ag_ca} agent CA policies ({ag_ro} report-only, 0 enforced) of {tot_ca} total"))
+        else:
+            rows.append(("UC-03", "Agent Conditional Access", "PASS", f"{ag_ca} agent CA policies ({ag_en} enforced, {ag_ro} report-only) of {tot_ca} total"))
     else:
-        rows.append(("UC-03", "Conditional Access policies", "FAIL", f"HTTP {st('UC-03_conditionalAccess')}"))
+        rows.append(("UC-03", "Agent Conditional Access", "FAIL", f"HTTP {st('UC-03_conditionalAccess')}"))
 
     # UC-04: Defender Advanced Hunting + Alerts v2 + Incidents
     if st("UC-04_defenderHunting") == 200:
@@ -111,23 +202,31 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     else:
         rows.append(("UC-04", "Defender KQL, alerts & incidents", "FAIL", f"HTTP {st('UC-04_defenderHunting')}"))
 
-    # UC-05: Sensitivity labels & PII data protection
+    # UC-05: Sensitivity labels & DLP
     if st("UC-05_sensitivityLabels") == 200:
         lbl = vals("UC-05_sensitivityLabels")
         en = sum(1 for x in lbl if x.get("isEnabled"))
-        rows.append(("UC-05", "Sensitivity labels & DLP", "PASS", f"{len(lbl)} Purview labels ({en} enabled); test PII block in gateway"))
+        if en == 0:
+            rows.append(("UC-05", "Sensitivity labels & DLP", "GAP", f"{len(lbl)} Purview labels (0 enabled)"))
+        else:
+            rows.append(("UC-05", "Sensitivity labels & DLP", "READY", f"{en}/{len(lbl)} Purview labels enabled; validate PII block in gateway"))
     else:
         rows.append(("UC-05", "Sensitivity labels & DLP", "FAIL", f"HTTP {st('UC-05_sensitivityLabels')}"))
 
-    # UC-06: Lifecycle transitions & audit trail
+    # UC-06: Lifecycle Workflows & directory audit trail
     if st("UC-06_directoryAudits") == 200:
         da = len(vals("UC-06_directoryAudits"))
-        aq = len(vals("UC-06_auditLogQueries")) if st("UC-06_auditLogQueries") == 200 else "n/a"
-        rows.append(("UC-06", "Lifecycle & directory audits", "PASS", f"{da} recent directory audits, {aq} Purview audit queries"))
+        wfs = vals("UC-06_lifecycleWorkflows") if st("UC-06_lifecycleWorkflows") == 200 else []
+        agent_wfs = [w for w in wfs if any(k in (w.get("displayName") or "").lower() for k in ("agent", "sponsor", "idg-ai", "a365"))]
+        if st("UC-06_lifecycleWorkflows") == 200 and len(agent_wfs) == 0:
+            rows.append(("UC-06", "Lifecycle workflows & audits", "GAP", f"0 agent/sponsor lifecycle workflows ({len(wfs)} total); run deploy_baseline_policies.py"))
+        else:
+            wf_en = sum(1 for w in agent_wfs if w.get("isEnabled"))
+            rows.append(("UC-06", "Lifecycle workflows & audits", "PASS" if wf_en else "READY", f"{len(agent_wfs)} agent/sponsor workflows ({wf_en} enabled), {da} recent audits"))
     else:
-        rows.append(("UC-06", "Lifecycle & directory audits", "FAIL", f"HTTP {st('UC-06_directoryAudits')}"))
+        rows.append(("UC-06", "Lifecycle workflows & audits", "FAIL", f"HTTP {st('UC-06_directoryAudits')}"))
 
-    # UC-07: Custom/third-party agent onboarding (blueprints)
+    # UC-07: Custom/third-party agent onboarding
     if st("UC-01_agentBlueprints") == 200:
         bp = vals("UC-01_agentBlueprints")
         custom = [b for b in bp if "copilot" not in (b.get("displayName") or "").lower()]
@@ -135,23 +234,25 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     else:
         rows.append(("UC-07", "Custom agent onboarding", "FAIL", f"HTTP {st('UC-01_agentBlueprints')}"))
 
-    # UC-08: Shadow AI discovery & Intune devices
+    # UC-08: Shadow AI & Intune endpoints
     if st("UC-17_intuneDevices") == 200:
         devs = vals("UC-17_intuneDevices")
         comp = sum(1 for x in devs if x.get("complianceState") == "compliant")
-        rows.append(("UC-08", "Shadow AI & Intune endpoints", "PASS", f"{len(devs)} Intune devices ({comp} compliant); verify blocks in portal"))
+        noncomp = len(devs) - comp
+        st_label = "GAP" if noncomp > 0 else "READY"
+        rows.append(("UC-08", "Shadow AI & Intune endpoints", st_label, f"{len(devs)} Intune devices ({comp} compliant, {noncomp} non-compliant)"))
     else:
         rows.append(("UC-08", "Shadow AI & Intune endpoints", "FAIL", f"HTTP {st('UC-17_intuneDevices')}"))
 
     # UC-09: Ownerless agent forensics
-    if own_audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
-        tot = own_audit.get("total", 0)
-        mo = own_audit.get("missing_owner", 0)
-        ms = own_audit.get("missing_sponsor", 0)
+    if audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
+        tot = audit.get("total", 0)
+        mo = audit.get("missing_owner_count", 0)
+        ms = audit.get("missing_sponsor_count", 0)
         if mo == 0 and ms == 0:
             rows.append(("UC-09", "Ownerless agent audit", "PASS", f"0 ownerless, 0 sponsorless ({tot} audited)"))
         else:
-            rows.append(("UC-09", "Ownerless agent audit", "ACTION NEEDED", f"{mo} ownerless, {ms} sponsorless (run bulk_assign_owners.py)"))
+            rows.append(("UC-09", "Ownerless agent audit", "GAP", f"{mo} ownerless, {ms} sponsorless (run bulk_assign_owners.py)"))
     else:
         rows.append(("UC-09", "Ownerless agent audit", "FAIL", "Could not audit /owners on agent identities"))
 
@@ -168,56 +269,63 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         if v_txt.startswith("PASS"):
             rows.append(("UC-11", "OTel eligibility & span routing", "PASS", f"Eligible; {', '.join(sinks)}"))
         elif v_txt.startswith("WARN"):
-            rows.append(("UC-11", "OTel eligibility & span routing", "ACTION NEEDED", v_txt))
+            rows.append(("UC-11", "OTel eligibility & span routing", "GAP", v_txt))
         else:
             rows.append(("UC-11", "OTel eligibility & span routing", "FAIL", v_txt))
     elif el_st == 200 and isinstance(el_body, dict) and el_body.get("enabled") is True:
-        rows.append(("UC-11", "OTel eligibility & span routing", "PASS", "Eligible (enabled=true); pass --probe-otel to test sinks"))
+        rows.append(("UC-11", "OTel eligibility & span routing", "READY", "Eligible (enabled=true); pass --probe-otel to prove sink routing"))
     elif el_st == 200 and isinstance(el_body, dict) and el_body.get("enabled") is False:
-        rows.append(("UC-11", "OTel eligibility & span routing", "ACTION NEEDED", "Not eligible: assign >=1 M365 E7 or Agent 365 license"))
+        rows.append(("UC-11", "OTel eligibility & span routing", "GAP", "Not eligible: assign >=1 M365 E7 or Agent 365 license"))
     else:
         rows.append(("UC-11", "OTel eligibility & span routing", "FAIL", f"HTTP {el_st}: {interpret_eligibility(el_st, el_body)}"))
 
     # UC-12: Govern tools & MCP servers
     rows.append(("UC-12", "Govern tools & MCP servers", "GATEWAY", "Test scoped allow/deny against your MCP gateway endpoint"))
 
-    # UC-13: Agent blast radius / Agent Map
+    # UC-13: Agent Map / blast radius
     rows.append(("UC-13", "Agent Map / blast radius", "PORTAL UI", "Verify in Defender/Entra Agent Map (no public Graph API yet)"))
 
     # UC-14: JIT Access Packages
     if st("UC-14_accessPackages") == 200:
         ap = vals("UC-14_accessPackages")
-        rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(ap)} access packages"))
+        agent_ap = [p for p in ap if any(k in (p.get("displayName") or "").lower() for k in ("agent", "idg-ai", "a365"))]
+        if len(agent_ap) == 0:
+            rows.append(("UC-14", "JIT Entra Access Packages", "GAP", f"0 agent access packages ({len(ap)} total); run deploy_baseline_policies.py"))
+        else:
+            rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(agent_ap)} agent access packages ({len(ap)} total)"))
     else:
         rows.append(("UC-14", "JIT Entra Access Packages", "FAIL", f"HTTP {st('UC-14_accessPackages')}"))
 
-    # UC-15: Real-time Defender pre_mcp_call tool evaluation
+    # UC-15: Real-time Defender pre_mcp_call
     rows.append(("UC-15", "Real-time pre_mcp_call check", "GATEWAY", "Test inline Agent Tools Threat Protection via MCP gateway"))
 
-    # UC-16: Prompt input-blocking DLP & Purview ESP sink
+    # UC-16: Prompt DLP & Purview ESP sink
     if "UC-11_otelSpanProbe" in report:
         _, sinks = interpret_trace_response(st("UC-11_otelSpanProbe"), report["UC-11_otelSpanProbe"].get("body"))
         if "esp=sent" in sinks:
-            rows.append(("UC-16", "Prompt DLP & Purview ESP sink", "PASS", "Purview ESP sink live (esp=sent); test prompt block in gateway"))
+            rows.append(("UC-16", "Prompt DLP & Purview ESP sink", "PASS", "Purview ESP sink live (esp=sent); validate prompt block in gateway"))
         else:
-            rows.append(("UC-16", "Prompt DLP & Purview ESP sink", "ACTION NEEDED", f"ESP sink not sent ({', '.join(sinks) or 'check OTel'})"))
+            rows.append(("UC-16", "Prompt DLP & Purview ESP sink", "GAP", f"ESP sink not sent ({', '.join(sinks) or 'check OTel'})"))
     else:
         rows.append(("UC-16", "Prompt DLP & Purview ESP sink", "GATEWAY", "Pass --probe-otel to verify Purview ESP sink + gateway DLP"))
 
-    # UC-17: Network controls (GSA) & Intune compliance
+    # UC-17: Network (GSA) & device posture
     if st("UC-17_gsaProfiles") == 200 and st("UC-17_intuneDevices") == 200:
         gsa = vals("UC-17_gsaProfiles")
         gsa_en = sum(1 for x in gsa if x.get("state") == "enabled")
         devs = vals("UC-17_intuneDevices")
         comp = sum(1 for x in devs if x.get("complianceState") == "compliant")
-        rows.append(("UC-17", "Network (GSA) & device posture", "PASS", f"{len(gsa)} GSA profiles ({gsa_en} enabled), {comp}/{len(devs)} compliant devices"))
+        if gsa_en == 0:
+            rows.append(("UC-17", "Network (GSA) & device posture", "GAP", f"0/{len(gsa)} GSA profiles enabled; {comp}/{len(devs)} compliant devices"))
+        else:
+            rows.append(("UC-17", "Network (GSA) & device posture", "PASS", f"{gsa_en}/{len(gsa)} GSA profiles enabled; {comp}/{len(devs)} compliant devices"))
     else:
         rows.append(("UC-17", "Network (GSA) & device posture", "FAIL", f"GSA HTTP {st('UC-17_gsaProfiles')} / Intune HTTP {st('UC-17_intuneDevices')}"))
 
-    # UC-18: External AI platforms (AWS Bedrock, Vertex, Salesforce)
+    # UC-18: External AI platforms
     rows.append(("UC-18", "External AI platforms", "PORTAL UI", "Configure external cloud connectors in Agent 365 portal"))
 
-    # UC-19: AI spend governance & ROI Business Analytics
+    # UC-19: AI spend governance & ROI
     if "UC-11_otelForwarder" in report and st("UC-11_otelForwarder") == 200:
         rows.append(("UC-19", "AI spend & usage analytics", "PASS", "Local OTel forwarder stats reachable (A365_OTEL_STATS_URL)"))
     else:
@@ -228,38 +336,75 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         ed = vals("UC-20_ediscoveryCases")
         rows.append(("UC-20", "Purview Audit & eDiscovery", "PASS", f"{len(ed)} eDiscovery cases"))
     elif st("UC-20_ediscoveryCases") == 401:
-        rows.append(("UC-20", "Purview Audit & eDiscovery", "ACTION NEEDED", "HTTP 401: Register SP in Purview (Connect-IPPSSession, see README)"))
+        rows.append(("UC-20", "Purview Audit & eDiscovery", "GAP", "HTTP 401: Register SP in Purview (Connect-IPPSSession, see README)"))
     else:
         rows.append(("UC-20", "Purview Audit & eDiscovery", "FAIL", f"HTTP {st('UC-20_ediscoveryCases')}"))
 
     return rows
 
 
-def render_markdown(tenant_id: str, run_at: str, rows: list[tuple[str, str, str, str]]) -> str:
+def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[str, str, str, str]]) -> str:
     passed = sum(1 for r in rows if r[2] == "PASS")
-    action = sum(1 for r in rows if r[2] == "ACTION NEEDED")
+    ready = sum(1 for r in rows if r[2] == "READY")
+    gaps = [r for r in rows if r[2] == "GAP"]
     manual = sum(1 for r in rows if r[2] in ("PORTAL UI", "GATEWAY"))
     failed = sum(1 for r in rows if r[2] == "FAIL")
+    audit = report.get("agentRiskAudit", {})
+    ca_cov = report.get("agentCaCoverage", {})
+
     lines = [
-        "# Microsoft Agent 365 Programmatic Evaluation Summary (UC-01 to UC-20)",
+        "# Microsoft Agent 365 Institutional Proof-of-Value (PoV) Brief",
         "",
         f"- **Tenant ID**: `{tenant_id}`",
         f"- **Captured (UTC)**: `{run_at}`",
-        f"- **Scorecard**: **{passed} PASS** | {action} Action Needed | {manual} Portal/Gateway | {failed} Fail (20/20 use cases accounted for)",
+        f"- **Scorecard**: **{passed} PASS** | **{ready} READY** | **{len(gaps)} GAP** | {manual} Portal/Gateway | {failed} Fail (20/20 covered)",
+        "",
+        "## Executive Risk Baseline",
+        "",
+        f"1. **Agent inventory by origin**: {audit.get('total', 0)} total agents (`{audit.get('by_origin', {})}`)",
+        f"2. **Ownership gaps**: {audit.get('missing_owner_count', 0)} ownerless, {audit.get('missing_sponsor_count', 0)} sponsorless",
+        f"3. **High-privilege blast radius**: {len(audit.get('high_risk_agents', []))} agent(s) holding high-risk Graph write roles",
+        f"4. **Agent Conditional Access coverage**: {ca_cov.get('agent_ca_policies', 0)} agent-scoped CA policies ({ca_cov.get('agent_ca_enforced', 0)} enforced, {ca_cov.get('agent_ca_report_only', 0)} report-only) out of {ca_cov.get('total_ca_policies', 0)} total",
+        "",
+    ]
+    if audit.get("high_risk_agents"):
+        lines.append("### Flagged High-Risk Agents")
+        lines.append("")
+        for hr in audit["high_risk_agents"]:
+            lines.append(f"- **{hr['displayName']}** (`{hr['id']}`): `{', '.join(hr['highRiskRoles'])}`")
+        lines.append("")
+
+    if gaps:
+        lines.append("## Open Governance Gaps Found")
+        lines.append("")
+        for uc, control, _, finding in gaps:
+            lines.append(f"- **`{uc}` {control}**: {finding}")
+        lines.append("")
+
+    lines.extend([
+        "## Full 20-Use-Case PoV Scorecard (UC-01 to UC-20)",
         "",
         "| Use Case | Control | Status | Live Finding |",
         "| --- | --- | --- | --- |",
-    ]
+    ])
     for uc, control, verdict, finding in rows:
         lines.append(f"| `{uc}` | {control} | **{verdict}** | {finding} |")
-    lines.append("")
+    lines.extend([
+        "",
+        "## Recommended Next Steps",
+        "",
+        "1. **Deploy starter Agent CA, Lifecycle Workflow, and JIT Access Package (safe report-only/draft)**: `python3 deploy_baseline_policies.py --apply` (requires `python3 bootstrap_app.py --with-write --reuse-existing`).",
+        "2. **Prove live enforcement (sponsor gate + kill-switch + tagged OTel trace)**: `python3 pov_controls.py --sponsor-user-id <entra-user-object-id>`.",
+        "3. **Remediate ownerless/sponsorless agents**: `python3 bulk_assign_owners.py --target-user-id <entra-user-object-id> --apply`.",
+        "",
+    ])
     return "\n".join(lines)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Programmatic Microsoft Agent 365 evaluation harness (UC-01..UC-20).")
+    parser = argparse.ArgumentParser(description="Institutional Microsoft Agent 365 PoV baseline evaluator (UC-01..UC-20).")
     parser.add_argument("--out", default="a365-eval-report.json", help="Path to write raw JSON evidence report")
-    parser.add_argument("--md", help="Path to write readable Markdown summary (defaults to <out-stem>.md)")
+    parser.add_argument("--md", help="Path to write readable Markdown PoV brief (defaults to <out-stem>.md)")
     parser.add_argument("--probe-otel", action="store_true", help="Also submit one synthetic UC-11 OTLP span to verify Defender/Sentinel/Purview sink routing")
     args = parser.parse_args()
 
@@ -274,23 +419,27 @@ def main() -> None:
     report: dict = {
         "UC-01_agentIdentities": call("GET", "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime", h),
         "UC-01_agentBlueprints": call("GET", "https://graph.microsoft.com/beta/applications/microsoft.graph.agentIdentityBlueprint?$select=id,displayName,appId", h),
-        "UC-03_conditionalAccess": call("GET", "https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$select=id,displayName,state", h),
+        "UC-03_conditionalAccess": call("GET", "https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName,state,conditions", h),
         "UC-04_defenderHunting": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AlertInfo | where Timestamp > ago(30d) | summarize AlertCount=count() by ServiceSource, Severity"}),
         "UC-04_alertsV2": call("GET", "https://graph.microsoft.com/v1.0/security/alerts_v2?$top=5&$select=id,title,severity,status,serviceSource", h),
         "UC-04_incidents": call("GET", "https://graph.microsoft.com/v1.0/security/incidents?$top=5&$select=id,displayName,severity,status", h),
         "UC-05_sensitivityLabels": call("GET", "https://graph.microsoft.com/v1.0/security/dataSecurityAndGovernance/sensitivityLabels?$select=id,name,isEnabled", h),
         "UC-06_directoryAudits": call("GET", "https://graph.microsoft.com/v1.0/auditLogs/directoryAudits?$top=10", h),
         "UC-06_auditLogQueries": call("GET", "https://graph.microsoft.com/beta/security/auditLog/queries?$top=5&$select=id,displayName,status", h),
+        "UC-06_lifecycleWorkflows": call("GET", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,category,isEnabled", h),
         "UC-14_accessPackages": call("GET", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName,description", h),
         "UC-17_intuneDevices": call("GET", "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState", h),
         "UC-17_gsaProfiles": call("GET", "https://graph.microsoft.com/beta/networkAccess/forwardingProfiles?$select=name,state,trafficForwardingType", h),
         "UC-20_ediscoveryCases": call("GET", "https://graph.microsoft.com/v1.0/security/cases/ediscoveryCases?$select=id,displayName,status", h),
     }
 
-    # Live read-only ownership & sponsor audit for UC-02 and UC-09
     if report["UC-01_agentIdentities"]["status"] == 200:
         ag_list = (report["UC-01_agentIdentities"].get("body") or {}).get("value", [])
-        report["UC-02_09_ownershipAudit"] = audit_owners_and_sponsors(ag_list, h)
+        report["agentRiskAudit"] = audit_agents(ag_list, h)
+
+    if report["UC-03_conditionalAccess"]["status"] == 200:
+        ca_list = (report["UC-03_conditionalAccess"].get("body") or {}).get("value", [])
+        report["agentCaCoverage"] = analyze_agent_ca_coverage(ca_list)
 
     if tenant_id != "unknown" and not os.environ.get("A365_SKIP_OTEL"):
         try:
@@ -328,25 +477,24 @@ def main() -> None:
 
     rows = build_scorecard_rows(report)
     md_path = Path(args.md) if args.md else out_path.with_suffix(".md")
-    md_path.write_text(render_markdown(tenant_id, run_at, rows), encoding="utf-8")
+    md_path.write_text(render_markdown(tenant_id, run_at, report, rows), encoding="utf-8")
 
     passed = sum(1 for r in rows if r[2] == "PASS")
-    action = sum(1 for r in rows if r[2] == "ACTION NEEDED")
+    ready = sum(1 for r in rows if r[2] == "READY")
+    gaps = sum(1 for r in rows if r[2] == "GAP")
     manual = sum(1 for r in rows if r[2] in ("PORTAL UI", "GATEWAY"))
     failed = sum(1 for r in rows if r[2] == "FAIL")
 
-    print(f"\nMicrosoft Agent 365 Evaluation Scorecard (UC-01..UC-20) | Tenant: {tenant_id} | {run_at}")
-    print(f"Summary: {passed} PASS | {action} ACTION NEEDED | {manual} PORTAL/GATEWAY | {failed} FAIL (20/20 covered)")
-    print("-" * 110)
-    print(f"{'UC':<7} {'CONTROL':<33} {'STATUS':<14} {'LIVE FINDING'}")
-    print("-" * 110)
+    print(f"\nMicrosoft Agent 365 PoV Scorecard (UC-01..UC-20) | Tenant: {tenant_id} | {run_at}")
+    print(f"Summary: {passed} PASS | {ready} READY | {gaps} GAP | {manual} PORTAL/GATEWAY | {failed} FAIL (20/20 covered)")
+    print("-" * 116)
+    print(f"{'UC':<7} {'CONTROL':<33} {'STATUS':<11} {'LIVE FINDING'}")
+    print("-" * 116)
     for uc, control, verdict, finding in rows:
-        print(f"{uc:<7} {control:<33} {verdict:<14} {finding}")
-    print("-" * 110)
+        print(f"{uc:<7} {control:<33} {verdict:<11} {finding}")
+    print("-" * 116)
     print(f"JSON evidence : {out_path}")
-    print(f"Markdown brief: {md_path}")
-    if not args.probe_otel:
-        print("Tip: Pass --probe-otel to also verify live UC-11/UC-16 Defender/Sentinel/Purview span routing.")
+    print(f"Executive PoV : {md_path}")
 
 
 if __name__ == "__main__":

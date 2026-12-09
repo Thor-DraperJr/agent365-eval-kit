@@ -286,8 +286,17 @@ def main() -> None:
         print("DRY RUN: No Entra objects, certificates, or .env files were created.")
         return
 
-    cert_path, key_path, cert_der = generate_self_signed_cert(repo_dir / args.cert_dir, args.display_name, args.cert_days)
-    print(f"Generated X.509 keypair: {cert_path} (private key: {key_path})")
+    cert_dir_path = repo_dir / args.cert_dir
+    existing_cert = cert_dir_path / "app-cert.pem"
+    existing_key = cert_dir_path / "app-key.pem"
+    if args.reuse_existing and existing_cert.is_file() and existing_key.is_file():
+        cert_path = existing_cert.resolve()
+        key_path = existing_key.resolve()
+        cert_der = x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(serialization.Encoding.DER)
+        print(f"Reusing existing local X.509 keypair: {cert_path}")
+    else:
+        cert_path, key_path, cert_der = generate_self_signed_cert(cert_dir_path, args.display_name, args.cert_days)
+        print(f"Generated X.509 keypair: {cert_path} (private key: {key_path})")
 
     key_cred = {
         "type": "AsymmetricX509Cert",

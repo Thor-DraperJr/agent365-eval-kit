@@ -9,7 +9,9 @@ Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell
 3. **`otel_probe.py`** - Dedicated `UC-11` OpenTelemetry evaluation utility. Checks tenant observability eligibility, sends one spec-compliant OTLP/HTTP+JSON `invoke_agent` span, and interprets per-sink routing (`flashpoint`, `sentinel`, `esp`).
 4. **`bulk_assign_owners.py`** - Forensic audit and bulk assignment for ownerless and sponsorless `microsoft.graph.agentIdentity` records. Classifies origin (Copilot Studio, Security Copilot, Azure AI Foundry, or Custom Blueprint), runs in dry-run mode by default, and supports `--apply`, `--owners-only`, and `--sponsors-only`.
 5. **`graph_auth.py`** - Certificate-backed RS256 client-assertion helper (`x5t` SHA-1 thumbprint, zero client secrets) with automatic `.env` loading.
-6. **`permissions.json`** - Strictly read-only default permission matrix (14 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
+6. **`deploy_baseline_policies.py`** - Provisions (in safe report-only/draft mode) or deletes starter Agent 365 PoV governance policies: an Agent Conditional Access policy (`A365-PoV-CA-01`), an Agent Sponsor Leaver Lifecycle Workflow (`A365-PoV-LW-01`), and a 24-hour JIT Access Package (`A365-PoV-AP-01`).
+7. **`pov_controls.py`** - Active enforcement validation with auto-cleanup: `UC-02` sponsorless-agent negative test, `UC-06` sandbox create/disable/delete kill-switch proof, and `UC-11`/`UC-16` tagged OTLP span routing.
+8. **`permissions.json`** - Strictly read-only default permission matrix (14 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
 
 ## Quick start (read-only by default, <5 minutes)
 
@@ -40,6 +42,15 @@ python3 bootstrap_app.py --delete
 ```bash
 python3 bootstrap_app.py --with-write --reuse-existing
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
+
+# Deploy starter Agent CA (report-only), Lifecycle Workflow (draft), and 24h JIT Access Package
+python3 deploy_baseline_policies.py --apply
+
+# Run active enforcement proof (UC-02 sponsor gate, UC-06 kill-switch, UC-11/UC-16 OTel)
+python3 pov_controls.py --sponsor-user-id "<entra-user-object-id>"
+
+# Cleanly remove all A365-PoV baseline policies after validation
+python3 deploy_baseline_policies.py --delete
 ```
 
 **Note on `UC-20` (`ediscoveryCases`)**: Microsoft Purview eDiscovery enforces its own data-plane RBAC in addition to Graph `eDiscovery.Read.All`. A brand-new least-privilege Service Principal will return `HTTP 200` on all other 13 checks immediately and `HTTP 401` on `UC-20_ediscoveryCases` until you register its Enterprise Application Object ID in Security & Compliance PowerShell (`Connect-IPPSSession` -> `New-ServicePrincipal -AppId <appId> -ObjectId <spObjectId>`, `Add-RoleGroupMember -Identity "eDiscoveryManager" -Member <spObjectId>`, `Add-eDiscoveryCaseAdmin -User <spObjectId>`).

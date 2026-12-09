@@ -10,6 +10,7 @@
     "DeviceManagementManagedDevices.Read.All",
     "NetworkAccess.Read.All",
     "EntitlementManagement.Read.All",
+    "LifecycleWorkflows.Read.All",
     "SecurityAlert.Read.All",
     "SecurityIncident.Read.All",
     "SensitivityLabels.Read.All",
@@ -21,7 +22,9 @@
     "AgentIdentityBlueprint.ReadWrite.All",
     "AgentInstance.ReadWrite.All",
     "Policy.ReadWrite.ConditionalAccess",
-    "NetworkAccess.ReadWrite.All"
+    "NetworkAccess.ReadWrite.All",
+    "LifecycleWorkflows.ReadWrite.All",
+    "EntitlementManagement.ReadWrite.All"
   ],
   "agent365_observability_resource": "9b975845-388f-4429-889e-eab1ef63949c",
   "agent365_observability_roles": [
