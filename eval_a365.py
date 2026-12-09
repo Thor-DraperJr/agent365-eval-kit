@@ -330,7 +330,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         rows.append(("UC-12", "Govern tools & MCP servers", "GATEWAY", f"GSA MCP API HTTP {st('UC-12_mcpPolicies')}; test scoped allow/deny in MCP gateway"))
 
     # UC-13: Agent Map / blast radius
-    rows.append(("UC-13", "Agent Map / blast radius", "PORTAL UI", "Verify in Defender/Entra Agent Map (no public Graph API yet)"))
+    rows.append(("UC-13", "Lateral attack paths (Defender)", "PORTAL UI", "Open Defender Portal > AI agents > Agent pane > Attack paths (no public Graph API yet)"))
 
     # UC-14: JIT Access Packages
     if st("UC-14_accessPackages") == 200:
