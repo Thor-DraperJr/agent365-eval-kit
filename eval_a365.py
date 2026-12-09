@@ -75,6 +75,7 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
     role_names = get_graph_role_name_map(headers)
     missing_owner: list[str] = []
     missing_sponsor: list[str] = []
+    group_cosponsor_count = 0
     high_risk_agents: list[dict] = []
     by_origin: dict[str, int] = {}
     errors = 0
@@ -94,8 +95,11 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
         else:
             if not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
                 missing_owner.append(name)
-            if not (isinstance(r_spn["body"], dict) and r_spn["body"].get("value")):
+            spn_vals = r_spn["body"].get("value", []) if isinstance(r_spn["body"], dict) else []
+            if not spn_vals:
                 missing_sponsor.append(name)
+            elif any("group" in (s.get("@odata.type") or "").lower() for s in spn_vals):
+                group_cosponsor_count += 1
 
         r_roles = call("GET", f"https://graph.microsoft.com/v1.0/servicePrincipals/{aid}/appRoleAssignments?$select=appRoleId,resourceDisplayName", headers)
         if r_roles["status"] == 200 and isinstance(r_roles["body"], dict):
@@ -112,6 +116,7 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
         "by_origin": by_origin,
         "missing_owner_count": len(missing_owner),
         "missing_sponsor_count": len(missing_sponsor),
+        "group_cosponsor_count": group_cosponsor_count,
         "missing_owner_sample": missing_owner[:5],
         "missing_sponsor_sample": missing_sponsor[:5],
         "high_risk_agents": high_risk_agents,
@@ -255,7 +260,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         mo = audit.get("missing_owner_count", 0)
         ms = audit.get("missing_sponsor_count", 0)
         if mo == 0 and ms == 0:
-            rows.append(("UC-09", "Ownerless agent audit", "PASS", f"0 ownerless, 0 sponsorless ({tot} audited)"))
+            grp_c = audit.get("group_cosponsor_count", 0)
+            rows.append(("UC-09", "Ownerless agent audit", "PASS", f"0 ownerless, 0 sponsorless ({tot} audited, {grp_c}/{tot} with M365 group cosponsor)"))
         else:
             rows.append(("UC-09", "Ownerless agent audit", "GAP", f"{mo} ownerless, {ms} sponsorless (run bulk_assign_owners.py)"))
     else:
@@ -309,7 +315,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     # UC-14: JIT Access Packages
     if st("UC-14_accessPackages") == 200:
         ap = vals("UC-14_accessPackages")
-        agent_ap = [p for p in ap if any(k in (p.get("displayName") or "").lower() for k in ("agent", "idg-ai", "a365"))]
+        agent_ap = [p for p in ap if any(k in (p.get("displayName") or "").lower() for k in ("agent", "idg-ai", "a365", "ai-ap"))]
         if len(agent_ap) == 0:
             rows.append(("UC-14", "JIT Entra Access Packages", "GAP", f"0 agent access packages ({len(ap)} total); run deploy_baseline_policies.py"))
         else:
@@ -429,11 +435,11 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
     lines.extend([
         "## Full 20-Use-Case PoV Scorecard (UC-01 to UC-20)",
         "",
-        "| Use Case | Control | Status | Live Finding |",
-        "| --- | --- | --- | --- |",
+        "| Use Case | Control | Status | Live Finding | Why It Matters |",
+        "| --- | --- | --- | --- | --- |",
     ])
     for uc, control, verdict, finding in rows:
-        lines.append(f"| `{uc}` | {control} | **{verdict}** | {finding} |")
+        lines.append(f"| `{uc}` | {control} | **{verdict}** | {finding} | {UC_WHY.get(uc, '')} |")
     lines.extend([
         "",
         "## Recommended Non-Disruptive PoV Templates & Microsoft Learn Citations",
@@ -445,6 +451,7 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         "3. **Agent Inactivity & Minimum Sponsor Policy (Portal)**: Enable the built-in Default Inactivity Policy (`60d` notify -> `90d` disable -> `455d` delete) and custom minimum-sponsor rules in `Entra > ID Governance > Lifecycle Policies > Agent ID`. Sources: [Default inactivity policy](https://learn.microsoft.com/en-us/entra/id-governance/agent-default-inactivity-policy), [Agent ID lifecycle policies](https://learn.microsoft.com/en-us/entra/id-governance/agent-lifecycle-policies).",
         "4. **2-Tier Agent Access Packages (`AI-AP01-Std-90d`, `AI-AP02-JIT-24h` in `AI-Agents` catalog)**: Dedicated agent catalog (separate from human App/SharePoint packages) for time-bound, sponsor-approved group, API permission, and directory role assignments. Source: [Access packages for agent identities](https://learn.microsoft.com/en-us/entra/agent-id/agent-access-packages).",
         "5. **GSA MCP Firewall (`AI-MCP01-Policy`, `AI-TLS01-MCP`, `AI-GSA01-MCP`)**: Non-disruptive starter MCP firewall, TLS inspection (default bypass), and disabled GSA filtering profile for pilot MCP server/tool governance. Source: [Configure Global Secure Access MCP firewall](https://learn.microsoft.com/en-us/entra/global-secure-access/how-to-configure-mcp-firewall).",
+        "6. **Tenant Blueprint Restriction & Group Cosponsors (Portal + Graph)**: Set `Users can create agent blueprints = No` in Entra (gates code-first/Foundry blueprint creation; not yet readable via Graph API) and bind a Microsoft 365 group cosponsor (e.g., `AI-Governance-Ops`) via `bulk_assign_owners.py --cosponsor-group-id <groupId>` for centralized stale-agent notifications. Sources: [Create an agent identity blueprint](https://learn.microsoft.com/en-us/entra/agent-id/create-blueprint), [Owners, sponsors, and managers](https://learn.microsoft.com/en-us/entra/agent-id/agent-owners-sponsors-managers).",
         "",
         "### Deployment & Validation Commands",
         "",
@@ -461,7 +468,7 @@ def main() -> None:
     parser.add_argument("--out", default="a365-eval-report.json", help="Path to write raw JSON evidence report")
     parser.add_argument("--md", help="Path to write readable Markdown PoV brief (defaults to <out-stem>.md)")
     parser.add_argument("--probe-otel", action="store_true", help="Also submit one synthetic UC-11 OTLP span to verify Defender/Sentinel/Purview sink routing")
-    parser.add_argument("--deploy-gaps", action="store_true", help="If UC-03/UC-06/UC-14 templates are missing, deploy them non-disruptively (report-only/draft)")
+    parser.add_argument("--deploy-gaps", action="store_true", help="If UC-03/UC-06/UC-12/UC-14 templates are missing, deploy them non-disruptively (report-only/draft)")
     args = parser.parse_args()
 
     load_dotenv()
@@ -562,7 +569,7 @@ def main() -> None:
             from deploy_baseline_policies import deploy_templates
             deploy_templates(h, apply=True)
         else:
-            print("\nNo UC-03/UC-06/UC-14 template gaps detected; nothing to deploy.")
+            print("\nNo UC-03/UC-06/UC-12/UC-14 template gaps detected; nothing to deploy.")
     elif gap_ucs:
         print(f"\nTip: Detected template gaps ({', '.join(sorted(gap_ucs))}). Deploy non-disruptive templates with: python3 deploy_baseline_policies.py --apply")
 

@@ -551,7 +551,7 @@ def main() -> None:
         print("\nNon-disruptive PoV templates deployed. Next:")
         print("  1. Assign a pilot agent to AI-AP01-Std-90d / AI-AP02-JIT-24h (via CLI or https://myaccess.microsoft.com).")
         print("  2. Optional portal step: Enable Agent ID Default Inactivity Policy (60d/90d/455d) in Entra > ID Governance > Lifecycle Policies > Agent ID.")
-        print("  3. Re-run 'python3 eval_a365.py --probe-otel' to confirm updated UC-03/UC-06/UC-14 coverage.")
+        print("  3. Re-run 'python3 eval_a365.py --probe-otel' to confirm updated UC-03/UC-06/UC-12/UC-14 coverage.")
 
 
 if __name__ == "__main__":

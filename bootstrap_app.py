@@ -184,7 +184,7 @@ def main() -> None:
     parser.add_argument("--display-name", default="Agent365-Eval-Kit", help="Entra application display name")
     parser.add_argument("--tenant-id", help="Override target Entra tenant GUID (defaults to active az login tenant)")
     parser.add_argument("--with-write", action="store_true", help="Also request ReadWrite Graph roles (only needed for bulk_assign_owners.py --apply or policy writes)")
-    parser.add_argument("--full", action="store_true", help="Deprecated alias (all 14 read-only Graph roles are now included by default)")
+    parser.add_argument("--full", action="store_true", help="Deprecated alias (all 16 read-only Graph roles are now included by default)")
     parser.add_argument("--no-otel", action="store_true", help="Skip requesting Agent365.Observability.OtelWrite")
     parser.add_argument("--cert-dir", default=".a365-certs", help="Directory to store generated X.509 certificate and private key")
     parser.add_argument("--cert-days", type=int, default=365, help="Self-signed certificate validity in days")

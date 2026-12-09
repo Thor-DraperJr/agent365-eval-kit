@@ -58,7 +58,7 @@ python3 pov_controls.py --sponsor-user-id "<entra-user-object-id>"
 python3 deploy_baseline_policies.py --delete
 ```
 
-**Note on `UC-20` (`ediscoveryCases`)**: Microsoft Purview eDiscovery enforces its own data-plane RBAC in addition to Graph `eDiscovery.Read.All`. A brand-new least-privilege Service Principal will return `HTTP 200` on all other 13 checks immediately and `HTTP 401` on `UC-20_ediscoveryCases` until you register its Enterprise Application Object ID in Security & Compliance PowerShell (`Connect-IPPSSession` -> `New-ServicePrincipal -AppId <appId> -ObjectId <spObjectId>`, `Add-RoleGroupMember -Identity "eDiscoveryManager" -Member <spObjectId>`, `Add-eDiscoveryCaseAdmin -User <spObjectId>`).
+**Note on `UC-20` (`ediscoveryCases`)**: Microsoft Purview eDiscovery enforces its own data-plane RBAC in addition to Graph `eDiscovery.Read.All`. A brand-new least-privilege Service Principal will return `HTTP 200` on all other 16 checks immediately and `HTTP 401` on `UC-20_ediscoveryCases` until you register its Enterprise Application Object ID in Security & Compliance PowerShell (`Connect-IPPSSession` -> `New-ServicePrincipal -AppId <appId> -ObjectId <spObjectId>`, `Add-RoleGroupMember -Identity "eDiscoveryManager" -Member <spObjectId>`, `Add-eDiscoveryCaseAdmin -User <spObjectId>`).
 
 If your tenant blocks CLI admin consent via PIM or Conditional Access, pass `--browser-consent` (or use the tenant-scoped consent URL printed by `bootstrap_app.py`) so an admin can approve the requested permissions in one click.
 
