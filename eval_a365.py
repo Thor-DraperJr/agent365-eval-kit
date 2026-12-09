@@ -218,11 +218,16 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         da = len(vals("UC-06_directoryAudits"))
         wfs = vals("UC-06_lifecycleWorkflows") if st("UC-06_lifecycleWorkflows") == 200 else []
         agent_wfs = [w for w in wfs if any(k in (w.get("displayName") or "").lower() for k in ("agent", "sponsor", "idg-ai", "a365"))]
+        has_leaver = any(w.get("category") == "leaver" for w in agent_wfs)
+        has_mover = any(w.get("category") == "mover" for w in agent_wfs)
         if st("UC-06_lifecycleWorkflows") == 200 and len(agent_wfs) == 0:
-            rows.append(("UC-06", "Lifecycle workflows & audits", "GAP", f"0 agent/sponsor lifecycle workflows ({len(wfs)} total); run deploy_baseline_policies.py"))
+            rows.append(("UC-06", "Lifecycle workflows & audits", "GAP", f"0 agent/sponsor workflows (need leaver+mover); run deploy_baseline_policies.py"))
+        elif st("UC-06_lifecycleWorkflows") == 200 and not (has_leaver and has_mover):
+            missing_cat = "mover" if has_leaver else "leaver"
+            rows.append(("UC-06", "Lifecycle workflows & audits", "GAP", f"{len(agent_wfs)} agent workflows (missing {missing_cat}); run deploy_baseline_policies.py"))
         else:
             wf_en = sum(1 for w in agent_wfs if w.get("isEnabled"))
-            rows.append(("UC-06", "Lifecycle workflows & audits", "PASS" if wf_en else "READY", f"{len(agent_wfs)} agent/sponsor workflows ({wf_en} enabled), {da} recent audits"))
+            rows.append(("UC-06", "Lifecycle workflows & audits", "PASS" if wf_en else "READY", f"{len(agent_wfs)} agent/sponsor workflows (leaver+mover, {wf_en} enabled), {da} audits"))
     else:
         rows.append(("UC-06", "Lifecycle workflows & audits", "FAIL", f"HTTP {st('UC-06_directoryAudits')}"))
 
@@ -391,9 +396,18 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         lines.append(f"| `{uc}` | {control} | **{verdict}** | {finding} |")
     lines.extend([
         "",
-        "## Recommended Next Steps",
+        "## Recommended Non-Disruptive PoV Templates & Microsoft Learn Citations",
         "",
-        "1. **Deploy starter Agent CA, Lifecycle Workflow, and JIT Access Package (safe report-only/draft)**: `python3 deploy_baseline_policies.py --apply` (requires `python3 bootstrap_app.py --with-write --reuse-existing`).",
+        "Deploy the starter governance templates in safe report-only/draft mode so pilot agents can be evaluated immediately without changing existing production policies:",
+        "",
+        "1. **Agent Conditional Access (Report-Only: `A365-PoV-CA-01`, `A365-PoV-CA-02`)**: Targets `agentIdentity` workloads on `agentIdRiskLevels` (`high` and `high,medium`) with `block` in `enabledForReportingButNotEnforced`. Source: [Target agent identities in Conditional Access](https://learn.microsoft.com/en-us/entra/identity/conditional-access/howto-target-agent-identities).",
+        "2. **Sponsor Continuity Lifecycle Workflows (Draft: `A365-PoV-LW-01` Leaver, `A365-PoV-LW-02` Mover)**: Automates manager sponsorship transfer and manager/cosponsor notifications when a human sponsor leaves or changes role. Source: [Agent identity sponsor tasks in Lifecycle Workflows](https://learn.microsoft.com/en-us/entra/id-governance/agent-sponsor-tasks).",
+        "3. **Agent Inactivity & Minimum Sponsor Policy (Portal)**: Enable the built-in Default Inactivity Policy (`60d` notify -> `90d` disable -> `455d` delete) and custom minimum-sponsor rules in `Entra > ID Governance > Lifecycle Policies > Agent ID`. Sources: [Default inactivity policy](https://learn.microsoft.com/en-us/entra/id-governance/agent-default-inactivity-policy), [Agent ID lifecycle policies](https://learn.microsoft.com/en-us/entra/id-governance/agent-lifecycle-policies).",
+        "4. **2-Tier Agent Access Packages (`A365-PoV-AP-01` 90d Standard, `A365-PoV-AP-02` 24h Elevated JIT)**: Dedicated agent catalog (separate from human App/SharePoint packages) for time-bound, sponsor-approved group, API permission, and directory role assignments. Source: [Access packages for agent identities](https://learn.microsoft.com/en-us/entra/agent-id/agent-access-packages).",
+        "",
+        "### Deployment & Validation Commands",
+        "",
+        "1. **Deploy all starter templates (safe report-only/draft)**: `python3 deploy_baseline_policies.py --apply --approver-user-id <entra-user-object-id>` (requires `python3 bootstrap_app.py --with-write --reuse-existing`).",
         "2. **Prove live enforcement (sponsor gate + kill-switch + tagged OTel trace)**: `python3 pov_controls.py --sponsor-user-id <entra-user-object-id>`.",
         "3. **Remediate ownerless/sponsorless agents**: `python3 bulk_assign_owners.py --target-user-id <entra-user-object-id> --apply`.",
         "",

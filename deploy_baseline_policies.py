@@ -1,27 +1,37 @@
 #!/usr/bin/env python3
-"""Deploy (or cleanly delete) starter Microsoft Agent 365 governance policies for an institutional PoV.
+"""Deploy (or cleanly remove) Microsoft Agent 365 institutional PoV governance templates.
 
-Provisions three safe-by-default baseline controls so a firm can validate real governance immediately:
-  1. Agent Conditional Access Policy (UC-03): 'A365-PoV-CA-01: Block high-risk agent identities'
-     Created in 'enabledForReportingButNotEnforced' (report-only) so it never causes lockouts.
-  2. Agent Sponsor Lifecycle Workflow (UC-02/UC-06): 'A365-PoV-LW-01: Agent Sponsor Leaver Continuity'
-     Created in disabled draft mode (isEnabled=false) ready for Identity Governance review.
-  3. Agent JIT Entitlement Catalog & Access Package (UC-14):
-     'A365-PoV Agent Governance' catalog + 'A365-PoV-AP-01: Agent Elevated Access (24h JIT)'.
+Strictly non-disruptive: never modifies existing tenant policies and creates all new policies
+in safe report-only or draft mode so the only remaining step is adding a pilot agent (CLI or portal).
 
-Requires write roles: python3 bootstrap_app.py --with-write --reuse-existing
-Dry-run by default; pass --apply to create, or --delete to remove all A365-PoV objects cleanly.
+Templates deployed (all prefixed 'A365-PoV-'):
+  1. CA Policy 1 (report-only):  A365-PoV-CA-01: Block high-risk agent identities
+  2. CA Policy 2 (report-only):  A365-PoV-CA-02: Block medium or high-risk pilot agents
+  3. Lifecycle Workflow 1 (draft): A365-PoV-LW-01: Agent Sponsor Leaves - Transfer Accountability (3 native tasks)
+  4. Lifecycle Workflow 2 (draft): A365-PoV-LW-02: Agent Sponsor Moves - Reconfirm Accountability (2 native tasks)
+  5. Entitlement Catalog:          A365-PoV Agent Governance
+  6. Access Package 1 (90d):       A365-PoV-AP-01: Agent Standard Access (90d)  [+ Assignment Policy if --approver-user-id]
+  7. Access Package 2 (24h JIT):   A365-PoV-AP-02: Agent Elevated Access (24h JIT) [+ Assignment Policy if --approver-user-id]
+
+Microsoft Learn references:
+  - Agent CA: https://learn.microsoft.com/en-us/entra/identity/conditional-access/howto-target-agent-identities
+  - Sponsor Lifecycle Tasks: https://learn.microsoft.com/en-us/entra/id-governance/agent-sponsor-tasks
+  - Agent Access Packages: https://learn.microsoft.com/en-us/entra/agent-id/agent-access-packages
+
+Dry-run by default; pass --apply to deploy, or --delete to remove all A365-PoV objects cleanly.
 """
 import argparse
-import json
-import urllib.parse
+import time
 import requests
 from graph_auth import get_graph_token
 
-CA_NAME = "A365-PoV-CA-01: Block high-risk agent identities"
-LW_NAME = "A365-PoV-LW-01: Agent Sponsor Leaver Continuity"
+CA_HIGH_NAME = "A365-PoV-CA-01: Block high-risk agent identities"
+CA_MED_NAME = "A365-PoV-CA-02: Block medium or high-risk pilot agents"
+LW_LEAVER_NAME = "A365-PoV-LW-01: Agent Sponsor Leaves - Transfer Accountability"
+LW_MOVER_NAME = "A365-PoV-LW-02: Agent Sponsor Moves - Reconfirm Accountability"
 CAT_NAME = "A365-PoV Agent Governance"
-AP_NAME = "A365-PoV-AP-01: Agent Elevated Access (24h JIT)"
+AP_STD_NAME = "A365-PoV-AP-01: Agent Standard Access (90d)"
+AP_JIT_NAME = "A365-PoV-AP-02: Agent Elevated Access (24h JIT)"
 
 
 def req(method: str, url: str, headers: dict, body: dict | None = None) -> tuple[int, dict | str]:
@@ -40,164 +50,279 @@ def find_by_name(url: str, name: str, headers: dict) -> list[dict]:
     return [x for x in data.get("value", []) if x.get("displayName") == name]
 
 
-def deploy_ca(headers: dict, apply: bool) -> None:
-    existing = find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName,state", CA_NAME, headers)
+def deploy_ca_policy(headers: dict, name: str, risk_levels: str, agent_targets: list[str], apply: bool) -> None:
+    existing = find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName,state", name, headers)
     if existing:
-        print(f"[SKIP]   CA Policy already exists: {CA_NAME} (id={existing[0]['id']}, state={existing[0].get('state')})")
+        print(f"[SKIP]   CA Policy exists: {name} (id={existing[0]['id']}, state={existing[0].get('state')})")
         return
     payload = {
-        "displayName": CA_NAME,
+        "displayName": name,
         "state": "enabledForReportingButNotEnforced",
         "conditions": {
             "clientAppTypes": ["all"],
-            "agentIdRiskLevels": "high",
+            "agentIdRiskLevels": risk_levels,
             "applications": {"includeApplications": ["All"]},
             "users": {"includeUsers": ["None"]},
             "clientApplications": {
                 "includeServicePrincipals": [],
-                "includeAgentIdServicePrincipals": ["All"],
+                "includeAgentIdServicePrincipals": agent_targets,
                 "excludeServicePrincipals": [],
             },
         },
         "grantControls": {"operator": "OR", "builtInControls": ["block"]},
     }
     if not apply:
-        print(f"[DRYRUN] Would create CA Policy (report-only): {CA_NAME}")
+        print(f"[DRYRUN] Would create CA Policy (report-only, risk={risk_levels}, targets={agent_targets}): {name}")
         return
     st, data = req("POST", "https://graph.microsoft.com/beta/identity/conditionalAccess/policies", headers, payload)
     if st >= 300:
-        raise RuntimeError(f"Create CA policy failed (HTTP {st}): {data}")
-    print(f"[CREATE] CA Policy (report-only): {CA_NAME} (id={data.get('id')})")
+        raise RuntimeError(f"Create CA policy '{name}' failed (HTTP {st}): {data}")
+    print(f"[CREATE] CA Policy (report-only): {name} (id={data.get('id')})")
 
 
-def deploy_lifecycle_workflow(headers: dict, apply: bool) -> None:
-    existing = find_by_name("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,isEnabled", LW_NAME, headers)
-    if existing:
-        print(f"[SKIP]   Lifecycle Workflow already exists: {LW_NAME} (id={existing[0]['id']}, enabled={existing[0].get('isEnabled')})")
+def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> None:
+    workflows = [
+        {
+            "displayName": LW_LEAVER_NAME,
+            "description": "PoV template: when an agent sponsor leaves, transfer sponsorships to manager and notify manager + cosponsors.",
+            "category": "leaver",
+            "isEnabled": False,
+            "isSchedulingEnabled": False,
+            "executionConditions": {
+                "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
+                "scope": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
+                    "rule": f"department eq '{pilot_dept}'",
+                },
+                "trigger": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.timeBasedAttributeTrigger",
+                    "timeBasedAttribute": "employeeLeaveDateTime",
+                    "offsetInDays": 0,
+                },
+            },
+            "tasks": [
+                {
+                    "category": "leaver,mover",
+                    "continueOnError": False,
+                    "description": "Transfer agent sponsorships from departing sponsor to their manager.",
+                    "displayName": "Transfer agent sponsorships to manager",
+                    "executionSequence": 1,
+                    "isEnabled": True,
+                    "taskDefinitionId": "b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a",
+                    "arguments": [],
+                },
+                {
+                    "category": "leaver,mover",
+                    "continueOnError": False,
+                    "description": "Notify the manager that agent sponsorships were transferred.",
+                    "displayName": "Notify new accountable manager",
+                    "executionSequence": 2,
+                    "isEnabled": True,
+                    "taskDefinitionId": "b8c4e1f9-3a7d-4b2e-9c5f-8d6a9b1c2e3f",
+                    "arguments": [],
+                },
+                {
+                    "category": "leaver,mover",
+                    "continueOnError": False,
+                    "description": "Notify remaining cosponsors of sponsor accountability transfer.",
+                    "displayName": "Notify remaining cosponsors",
+                    "executionSequence": 3,
+                    "isEnabled": True,
+                    "taskDefinitionId": "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",
+                    "arguments": [],
+                },
+            ],
+        },
+        {
+            "displayName": LW_MOVER_NAME,
+            "description": "PoV template: when an agent sponsor changes department, notify manager and cosponsors to reconfirm accountability.",
+            "category": "mover",
+            "isEnabled": False,
+            "isSchedulingEnabled": False,
+            "executionConditions": {
+                "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
+                "scope": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
+                    "rule": f"department eq '{pilot_dept}'",
+                },
+                "trigger": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.attributeChangeTrigger",
+                    "triggerAttributes": [{"name": "department"}],
+                },
+            },
+            "tasks": [
+                {
+                    "category": "leaver,mover",
+                    "continueOnError": False,
+                    "description": "Notify manager that an agent sponsor changed department.",
+                    "displayName": "Notify manager of sponsor role change",
+                    "executionSequence": 1,
+                    "isEnabled": True,
+                    "taskDefinitionId": "b8c4e1f9-3a7d-4b2e-9c5f-8d6a9b1c2e3f",
+                    "arguments": [],
+                },
+                {
+                    "category": "leaver,mover",
+                    "continueOnError": False,
+                    "description": "Notify remaining cosponsors that a sponsor changed department.",
+                    "displayName": "Notify cosponsors of sponsor role change",
+                    "executionSequence": 2,
+                    "isEnabled": True,
+                    "taskDefinitionId": "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",
+                    "arguments": [],
+                },
+            ],
+        },
+    ]
+
+    for wf in workflows:
+        name = wf["displayName"]
+        existing = find_by_name("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,isEnabled", name, headers)
+        if existing:
+            print(f"[SKIP]   Lifecycle Workflow exists: {name} (id={existing[0]['id']}, enabled={existing[0].get('isEnabled')})")
+            continue
+        if not apply:
+            print(f"[DRYRUN] Would create Lifecycle Workflow (draft/disabled, category={wf['category']}): {name}")
+            continue
+        st, data = req("POST", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows", headers, wf)
+        if st >= 300:
+            raise RuntimeError(f"Create Lifecycle Workflow '{name}' failed (HTTP {st}): {data}")
+        print(f"[CREATE] Lifecycle Workflow (draft/disabled): {name} (id={data.get('id')})")
+
+
+def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, duration_days: int, approver_user_id: str, apply: bool) -> None:
+    st, data = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap_id}'", headers)
+    if st == 200 and isinstance(data, dict):
+        for p in data.get("value", []):
+            if p.get("displayName") == policy_name:
+                print(f"[SKIP]   Assignment Policy exists: {policy_name} (id={p['id']})")
+                return
+    if not apply:
+        print(f"[DRYRUN] Would create Assignment Policy ({duration_days}d expiry, approver={approver_user_id}): {policy_name}")
         return
     payload = {
-        "displayName": LW_NAME,
-        "description": "PoV baseline: when a human sponsor of an Entra Agent Identity leaves the organization, trigger sponsor accountability handoff.",
-        "category": "leaver",
-        "isEnabled": False,
-        "isSchedulingEnabled": False,
-        "executionConditions": {
-            "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
-            "scope": {
-                "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
-                "rule": "department eq 'A365-PoV-Scope'",
-            },
-            "trigger": {
-                "@odata.type": "#microsoft.graph.identityGovernance.timeBasedAttributeTrigger",
-                "timeBasedAttribute": "employeeLeaveDateTime",
-                "offsetInDays": 0,
-            },
+        "accessPackageId": ap_id,
+        "displayName": policy_name,
+        "description": f"PoV template: {duration_days}-day time-bound access with mandatory approval.",
+        "durationInDays": duration_days,
+        "canExtend": duration_days >= 30,
+        "requestorSettings": {
+            "scopeType": "AllExistingDirectorySubjects",
+            "acceptRequests": True,
+            "allowedRequestors": [],
         },
-        "tasks": [
-            {
-                "category": "leaver,mover",
-                "continueOnError": False,
-                "description": "Transfer agent sponsorships from the departing sponsor to their manager.",
-                "displayName": "Transfer agent sponsorships to manager",
-                "executionSequence": 1,
-                "isEnabled": True,
-                "taskDefinitionId": "b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a",
-                "arguments": [],
-            },
-            {
-                "category": "leaver,mover",
-                "continueOnError": False,
-                "description": "Notify the manager that agent sponsorships were transferred to them.",
-                "displayName": "Notify new accountable manager",
-                "executionSequence": 2,
-                "isEnabled": True,
-                "taskDefinitionId": "b8c4e1f9-3a7d-4b2e-9c5f-8d6a9b1c2e3f",
-                "arguments": [],
-            },
-            {
-                "category": "leaver,mover",
-                "continueOnError": False,
-                "description": "Notify remaining cosponsors that agent accountability changed.",
-                "displayName": "Notify remaining cosponsors",
-                "executionSequence": 3,
-                "isEnabled": True,
-                "taskDefinitionId": "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",
-                "arguments": [],
-            },
-        ],
+        "requestApprovalSettings": {
+            "isApprovalRequired": True,
+            "isApprovalRequiredForExtension": True,
+            "isRequestorJustificationRequired": True,
+            "approvalMode": "SingleStage",
+            "approvalStages": [
+                {
+                    "approvalStageTimeOutInDays": 7 if duration_days >= 30 else 1,
+                    "isApproverJustificationRequired": True,
+                    "isEscalationEnabled": False,
+                    "escalationTimeInMinutes": 0,
+                    "primaryApprovers": [
+                        {
+                            "@odata.type": "#microsoft.graph.singleUser",
+                            "isBackup": False,
+                            "id": approver_user_id,
+                            "description": "PoV Primary Approver",
+                        }
+                    ],
+                    "escalationApprovers": [],
+                }
+            ],
+        },
     }
-    if not apply:
-        print(f"[DRYRUN] Would create Lifecycle Workflow (draft/disabled): {LW_NAME}")
-        return
-    st, data = req("POST", "https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows", headers, payload)
+    st, resp = req("POST", "https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies", headers, payload)
     if st >= 300:
-        raise RuntimeError(f"Create Lifecycle Workflow failed (HTTP {st}): {data}")
-    print(f"[CREATE] Lifecycle Workflow (draft/disabled): {LW_NAME} (id={data.get('id')})")
+        print(f"[WARN]   Assignment Policy '{policy_name}' returned HTTP {st} (add policy in Entra Portal > Entitlement Management): {str(resp)[:260]}")
+        return
+    print(f"[CREATE] Assignment Policy ({duration_days}d expiry): {policy_name} (id={resp.get('id')})")
 
 
-def deploy_access_package(headers: dict, apply: bool) -> None:
+def deploy_access_packages(headers: dict, approver_user_id: str | None, apply: bool) -> None:
     cats = find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs?$select=id,displayName", CAT_NAME, headers)
     cat_id = cats[0]["id"] if cats else None
     if not cat_id:
         if not apply:
             print(f"[DRYRUN] Would create Entitlement Catalog: {CAT_NAME}")
-            print(f"[DRYRUN] Would create JIT Access Package: {AP_NAME}")
+            print(f"[DRYRUN] Would create Access Package (90d): {AP_STD_NAME}")
+            print(f"[DRYRUN] Would create Access Package (24h JIT): {AP_JIT_NAME}")
             return
         st, data = req(
             "POST",
             "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs",
             headers,
-            {"displayName": CAT_NAME, "description": "Starter Agent 365 PoV entitlement catalog.", "state": "published", "isExternallyVisible": False},
+            {"displayName": CAT_NAME, "description": "Dedicated Agent 365 PoV entitlement catalog (groups, API permissions, allowed Entra roles).", "state": "published", "isExternallyVisible": False},
         )
         if st >= 300:
             raise RuntimeError(f"Create Entitlement Catalog failed (HTTP {st}): {data}")
         cat_id = data["id"]
         print(f"[CREATE] Entitlement Catalog: {CAT_NAME} (id={cat_id})")
     else:
-        print(f"[SKIP]   Entitlement Catalog already exists: {CAT_NAME} (id={cat_id})")
+        print(f"[SKIP]   Entitlement Catalog exists: {CAT_NAME} (id={cat_id})")
 
-    pkgs = find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", AP_NAME, headers)
-    if pkgs:
-        print(f"[SKIP]   JIT Access Package already exists: {AP_NAME} (id={pkgs[0]['id']})")
-        return
-    if not apply:
-        print(f"[DRYRUN] Would create JIT Access Package: {AP_NAME}")
-        return
-    st, data = req(
-        "POST",
-        "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages",
-        headers,
-        {
-            "displayName": AP_NAME,
-            "description": "PoV baseline: time-bound 24-hour elevated access package for Agent 365 governance validation.",
-            "isHidden": False,
-            "catalog": {"id": cat_id},
-        },
-    )
-    if st >= 300:
-        raise RuntimeError(f"Create Access Package failed (HTTP {st}): {data}")
-    print(f"[CREATE] JIT Access Package: {AP_NAME} (id={data.get('id')})")
+    packages = [
+        (AP_STD_NAME, "PoV baseline: standard 90-day recurring access package for pilot agent identities.", 90, "Standard 90d Approval Policy"),
+        (AP_JIT_NAME, "PoV baseline: time-bound 24-hour JIT elevated access package for pilot agent identities.", 1, "Elevated 24h JIT Approval Policy"),
+    ]
+    for ap_name, desc, days, pol_name in packages:
+        pkgs = find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", ap_name, headers)
+        ap_id = pkgs[0]["id"] if pkgs else None
+        if not ap_id:
+            if not apply:
+                print(f"[DRYRUN] Would create Access Package ({days}d): {ap_name}")
+                continue
+            st, data = req(
+                "POST",
+                "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages",
+                headers,
+                {"displayName": ap_name, "description": desc, "isHidden": False, "catalog": {"id": cat_id}},
+            )
+            if st >= 300:
+                raise RuntimeError(f"Create Access Package '{ap_name}' failed (HTTP {st}): {data}")
+            ap_id = data["id"]
+            print(f"[CREATE] Access Package ({days}d): {ap_name} (id={ap_id})")
+        else:
+            print(f"[SKIP]   Access Package exists: {ap_name} (id={ap_id})")
+
+        if approver_user_id and ap_id:
+            ensure_assignment_policy(headers, ap_id, pol_name, days, approver_user_id, apply)
 
 
 def delete_all(headers: dict) -> None:
-    for p in find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName", CA_NAME, headers):
-        st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identity/conditionalAccess/policies/{p['id']}", headers)
-        print(f"[DELETE] CA Policy {CA_NAME} -> HTTP {st}")
-    for w in find_by_name("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName", LW_NAME, headers):
-        st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows/{w['id']}", headers)
-        print(f"[DELETE] Lifecycle Workflow {LW_NAME} -> HTTP {st}")
-    for ap in find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", AP_NAME, headers):
-        st, _ = req("DELETE", f"https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages/{ap['id']}", headers)
-        print(f"[DELETE] Access Package {AP_NAME} -> HTTP {st}")
+    for ca_name in (CA_HIGH_NAME, CA_MED_NAME):
+        for p in find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName", ca_name, headers):
+            st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identity/conditionalAccess/policies/{p['id']}", headers)
+            print(f"[DELETE] CA Policy {ca_name} -> HTTP {st}")
+    for lw_name in (LW_LEAVER_NAME, LW_MOVER_NAME):
+        for w in find_by_name("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName", lw_name, headers):
+            st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows/{w['id']}", headers)
+            print(f"[DELETE] Lifecycle Workflow {lw_name} -> HTTP {st}")
+    for ap_name in (AP_STD_NAME, AP_JIT_NAME):
+        for ap in find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", ap_name, headers):
+            # Delete any assignment policies attached to the package first
+            st_p, pdata = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap['id']}'", headers)
+            if st_p == 200 and isinstance(pdata, dict):
+                for pol in pdata.get("value", []):
+                    req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies/{pol['id']}", headers)
+            st, _ = req("DELETE", f"https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages/{ap['id']}", headers)
+            print(f"[DELETE] Access Package {ap_name} -> HTTP {st}")
+    time.sleep(2)
     for cat in find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs?$select=id,displayName", CAT_NAME, headers):
         st, _ = req("DELETE", f"https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/catalogs/{cat['id']}", headers)
         print(f"[DELETE] Entitlement Catalog {CAT_NAME} -> HTTP {st}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Deploy or remove starter Agent 365 PoV governance policies.")
-    parser.add_argument("--apply", action="store_true", help="Create starter policies (default is dry-run)")
-    parser.add_argument("--delete", action="store_true", help="Delete all A365-PoV baseline policies cleanly")
+    parser = argparse.ArgumentParser(description="Deploy or remove non-disruptive Agent 365 PoV governance templates.")
+    parser.add_argument("--apply", action="store_true", help="Create starter templates (default is dry-run)")
+    parser.add_argument("--delete", action="store_true", help="Delete all A365-PoV templates cleanly")
+    parser.add_argument("--pilot-agent-ids", help="Comma-separated pilot agentIdentity object IDs for CA-02 (defaults to All)")
+    parser.add_argument("--pilot-department", default="A365-PoV-Scope", help="Department scope filter for starter Lifecycle Workflows")
+    parser.add_argument("--approver-user-id", help="Optional Entra User Object ID to also create requestable Assignment Policies on both Access Packages")
     args = parser.parse_args()
 
     token = get_graph_token()
@@ -207,13 +332,19 @@ def main() -> None:
         delete_all(headers)
         return
 
-    deploy_ca(headers, apply=args.apply)
-    deploy_lifecycle_workflow(headers, apply=args.apply)
-    deploy_access_package(headers, apply=args.apply)
+    pilot_targets = [x.strip() for x in args.pilot_agent_ids.split(",") if x.strip()] if args.pilot_agent_ids else ["All"]
+    deploy_ca_policy(headers, CA_HIGH_NAME, "high", ["All"], apply=args.apply)
+    deploy_ca_policy(headers, CA_MED_NAME, "high,medium", pilot_targets, apply=args.apply)
+    deploy_lifecycle_workflows(headers, args.pilot_department, apply=args.apply)
+    deploy_access_packages(headers, args.approver_user_id, apply=args.apply)
+
     if not args.apply:
-        print("\nDRY RUN complete. Re-run with --apply to deploy (all policies start in safe report-only/draft mode).")
+        print("\nDRY RUN complete. Re-run with --apply to deploy (all CA policies are report-only; workflows start in draft).")
     else:
-        print("\nBaseline deployed. Re-run 'python3 eval_a365.py --probe-otel' to verify updated UC-03/UC-06/UC-14 coverage.")
+        print("\nNon-disruptive PoV templates deployed. Next:")
+        print("  1. Assign a pilot agent to A365-PoV-AP-01 / A365-PoV-AP-02 (via CLI or https://myaccess.microsoft.com).")
+        print("  2. Optional portal step: Enable Agent ID Default Inactivity Policy (60d/90d/455d) in Entra > ID Governance > Lifecycle Policies > Agent ID.")
+        print("  3. Re-run 'python3 eval_a365.py --probe-otel' to confirm updated UC-03/UC-06/UC-14 coverage.")
 
 
 if __name__ == "__main__":

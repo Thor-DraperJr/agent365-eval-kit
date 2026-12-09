@@ -9,7 +9,7 @@ Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell
 3. **`otel_probe.py`** - Dedicated `UC-11` OpenTelemetry evaluation utility. Checks tenant observability eligibility, sends one spec-compliant OTLP/HTTP+JSON `invoke_agent` span, and interprets per-sink routing (`flashpoint`, `sentinel`, `esp`).
 4. **`bulk_assign_owners.py`** - Forensic audit and bulk assignment for ownerless and sponsorless `microsoft.graph.agentIdentity` records. Classifies origin (Copilot Studio, Security Copilot, Azure AI Foundry, or Custom Blueprint), runs in dry-run mode by default, and supports `--apply`, `--owners-only`, and `--sponsors-only`.
 5. **`graph_auth.py`** - Certificate-backed RS256 client-assertion helper (`x5t` SHA-1 thumbprint, zero client secrets) with automatic `.env` loading.
-6. **`deploy_baseline_policies.py`** - Provisions (in safe report-only/draft mode) or deletes starter Agent 365 PoV governance policies: an Agent Conditional Access policy (`A365-PoV-CA-01`), an Agent Sponsor Leaver Lifecycle Workflow (`A365-PoV-LW-01`), and a 24-hour JIT Access Package (`A365-PoV-AP-01`).
+6. **`deploy_baseline_policies.py`** - Non-disruptively deploys (in safe report-only/draft mode) or deletes the 6-object Agent 365 PoV template: 2 report-only Agent CA policies (`A365-PoV-CA-01`, `A365-PoV-CA-02` with optional `--pilot-agent-ids`), 2 Agent Sponsor Lifecycle Workflows (`A365-PoV-LW-01` Leaver + `A365-PoV-LW-02` Mover), and a dedicated Agent Catalog with 2-tier Access Packages (`A365-PoV-AP-01` 90d Standard + `A365-PoV-AP-02` 24h Elevated JIT, plus live Assignment Policies when `--approver-user-id` is provided).
 7. **`pov_controls.py`** - Active enforcement validation with auto-cleanup: `UC-02` sponsorless-agent negative test, `UC-06` sandbox create/disable/delete kill-switch proof, and `UC-11`/`UC-16` tagged OTLP span routing.
 8. **`permissions.json`** - Strictly read-only default permission matrix (14 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
 
@@ -44,7 +44,7 @@ python3 bootstrap_app.py --with-write --reuse-existing
 python3 bulk_assign_owners.py --target-user-id "<entra-user-object-id>" --apply
 
 # Deploy starter Agent CA (report-only), Lifecycle Workflow (draft), and 24h JIT Access Package
-python3 deploy_baseline_policies.py --apply
+python3 deploy_baseline_policies.py --apply --approver-user-id "<entra-user-object-id>"
 
 # Run active enforcement proof (UC-02 sponsor gate, UC-06 kill-switch, UC-11/UC-16 OTel)
 python3 pov_controls.py --sponsor-user-id "<entra-user-object-id>"
