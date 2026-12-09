@@ -153,6 +153,11 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         b = report.get(key, {}).get("body")
         return b.get("value", []) if isinstance(b, dict) else []
 
+    def perm_or_fail(code: int, role_hint: str) -> tuple[str, str]:
+        if code in (401, 403):
+            return ("NO PERMISSION", f"HTTP {code} - missing {role_hint} (not a tenant gap)")
+        return ("FAIL", f"HTTP {code}")
+
     def st(key: str) -> int:
         return int(report.get(key, {}).get("status", 0))
 
@@ -169,7 +174,9 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-01", "Discover agent sprawl & risk", "PASS", f"{len(ag)} agents, {len(bp)} blueprints; 0 hold high-risk Graph write roles"))
     else:
-        rows.append(("UC-01", "Discover agent sprawl & risk", "FAIL", f"HTTP {st('UC-01_agentIdentities')} / {st('UC-01_agentBlueprints')}"))
+        c1 = st("UC-01_agentIdentities") if st("UC-01_agentIdentities") != 200 else st("UC-01_agentBlueprints")
+        v1, m1 = perm_or_fail(c1, "AgentIdentity.Read.All / AgentIdentityBlueprint.Read.All")
+        rows.append(("UC-01", "Discover agent sprawl & risk", v1, m1))
 
     # UC-02: Mandatory human sponsor governance
     if audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
@@ -180,7 +187,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-02", "Mandatory human sponsor", "GAP", f"{ms}/{tot} agents missing sponsor (run bulk_assign_owners.py)"))
     else:
-        rows.append(("UC-02", "Mandatory human sponsor", "FAIL", "Could not audit /sponsors on agent identities"))
+        v2, m2 = perm_or_fail(st("UC-01_agentIdentities"), "AgentIdentity.Read.All")
+        rows.append(("UC-02", "Mandatory human sponsor", v2, m2))
 
     # UC-03: True Agent Conditional Access Coverage
     if st("UC-03_conditionalAccess") == 200:
@@ -197,7 +205,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-03", "Agent Conditional Access", "PASS", f"{ag_ca} agent CA policies ({ag_en} enforced, {ag_ro} report-only) of {tot_ca} total"))
     else:
-        rows.append(("UC-03", "Agent Conditional Access", "FAIL", f"HTTP {st('UC-03_conditionalAccess')}"))
+        v3, m3 = perm_or_fail(st("UC-03_conditionalAccess"), "Policy.Read.All")
+        rows.append(("UC-03", "Agent Conditional Access", v3, m3))
 
     # UC-04: Defender Advanced Hunting + Alerts v2 + Incidents
     if st("UC-04_defenderHunting") == 200:
@@ -213,7 +222,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         extra = f", {ai_tot} AgentsInfo ({med_risks} Med/High risk indicators)" if ai_tot else ""
         rows.append(("UC-04", "Defender KQL, alerts & incidents", "PASS", f"{h_total} alerts (30d), {i_cnt} incidents{extra}"))
     else:
-        rows.append(("UC-04", "Defender KQL, alerts & incidents", "FAIL", f"HTTP {st('UC-04_defenderHunting')}"))
+        v4, m4 = perm_or_fail(st("UC-04_defenderHunting"), "ThreatHunting.Read.All")
+        rows.append(("UC-04", "Defender KQL, alerts & incidents", v4, m4))
 
     # UC-05: Sensitivity labels & DLP
     if st("UC-05_sensitivityLabels") == 200:
@@ -224,7 +234,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-05", "Sensitivity labels & DLP", "READY", f"{en}/{len(lbl)} Purview labels enabled; validate PII block in gateway"))
     else:
-        rows.append(("UC-05", "Sensitivity labels & DLP", "FAIL", f"HTTP {st('UC-05_sensitivityLabels')}"))
+        v5, m5 = perm_or_fail(st("UC-05_sensitivityLabels"), "SensitivityLabels.Read.All")
+        rows.append(("UC-05", "Sensitivity labels & DLP", v5, m5))
 
     # UC-06: Lifecycle Workflows & directory audit trail
     if st("UC-06_directoryAudits") == 200:
@@ -233,7 +244,10 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         agent_wfs = report.get("agentLifecycleWorkflows") or []
         has_leaver = any(w.get("category") == "leaver" for w in agent_wfs)
         has_mover = any(w.get("category") == "mover" for w in agent_wfs)
-        if st("UC-06_lifecycleWorkflows") == 200 and len(agent_wfs) == 0:
+        if st("UC-06_lifecycleWorkflows") in (401, 403):
+            v6, m6 = perm_or_fail(st("UC-06_lifecycleWorkflows"), "LifecycleWorkflows.Read.All")
+            rows.append(("UC-06", "Lifecycle workflows & audits", v6, m6))
+        elif st("UC-06_lifecycleWorkflows") == 200 and len(agent_wfs) == 0:
             rows.append(("UC-06", "Lifecycle workflows & audits", "GAP", f"0 agent/sponsor workflows (need leaver+mover); run deploy_baseline_policies.py"))
         elif st("UC-06_lifecycleWorkflows") == 200 and not (has_leaver and has_mover):
             missing_cat = "mover" if has_leaver else "leaver"
@@ -246,14 +260,16 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
             del_ag = [d for d in (vals("UC-06_deletedAgentIdentities") if st("UC-06_deletedAgentIdentities") == 200 else []) if d.get("@odata.type") == "#microsoft.graph.agentIdentity"]
             rows.append(("UC-06", "Lifecycle workflows & audits", "PASS" if wf_en else "READY", f"{len(agent_wfs)} workflows (leaver+mover, {wf_en} enabled); agents: {en_ag} provisioned, {dis_ag} disabled, {len(del_ag)} deprovisioned"))
     else:
-        rows.append(("UC-06", "Lifecycle workflows & audits", "FAIL", f"HTTP {st('UC-06_directoryAudits')}"))
+        v6f, m6f = perm_or_fail(st("UC-06_directoryAudits"), "AuditLog.Read.All")
+        rows.append(("UC-06", "Lifecycle workflows & audits", v6f, m6f))
 
     # UC-07: Custom/third-party agent onboarding
     if st("UC-01_agentBlueprints") == 200:
         bp = vals("UC-01_agentBlueprints")
         rows.append(("UC-07", "Custom agent onboarding", "PASS" if bp else "READY", f"{len(bp)} tenant-registered agent blueprints (Foundry / custom / 3P)"))
     else:
-        rows.append(("UC-07", "Custom agent onboarding", "FAIL", f"HTTP {st('UC-01_agentBlueprints')}"))
+        v7, m7 = perm_or_fail(st("UC-01_agentBlueprints"), "AgentIdentityBlueprint.Read.All")
+        rows.append(("UC-07", "Custom agent onboarding", v7, m7))
 
     # UC-08: Shadow AI & Intune endpoints
     if st("UC-17_intuneDevices") == 200:
@@ -271,7 +287,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
             st_label = "GAP"
         rows.append(("UC-08", "Shadow AI & Intune endpoints", st_label, f"{len(devs)} Intune devices ({comp} compliant, {noncomp} non-compliant){la_note}{tvm_note}"))
     else:
-        rows.append(("UC-08", "Shadow AI & Intune endpoints", "FAIL", f"HTTP {st('UC-17_intuneDevices')}"))
+        v8, m8 = perm_or_fail(st("UC-17_intuneDevices"), "DeviceManagementManagedDevices.Read.All")
+        rows.append(("UC-08", "Shadow AI & Intune endpoints", v8, m8))
 
     # UC-09: Ownerless agent forensics
     if audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
@@ -284,7 +301,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-09", "Ownerless agent audit", "GAP", f"{mo} ownerless, {ms} sponsorless (run bulk_assign_owners.py)"))
     else:
-        rows.append(("UC-09", "Ownerless agent audit", "FAIL", "Could not audit /owners on agent identities"))
+        v9, m9 = perm_or_fail(st("UC-01_agentIdentities"), "AgentIdentity.Read.All")
+        rows.append(("UC-09", "Ownerless agent audit", v9, m9))
 
     # UC-10: Secretless cert-backed token exchange
     rows.append(("UC-10", "Secretless Entra token auth", "PASS", "RS256 X.509 client_assertion minted (0 client secrets)"))
@@ -332,7 +350,10 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     rows.append(("UC-13", "Lateral attack paths (Defender)", "PORTAL UI", "Open Defender Portal > AI agents > Agent pane > Attack paths (no public Graph API yet)"))
 
     # UC-14: JIT Access Packages
-    if st("UC-14_accessPackages") == 200:
+    if st("UC-14_accessPackages") == 200 and st("UC-14_apPolicies") in (401, 403):
+        v14p, m14p = perm_or_fail(st("UC-14_apPolicies"), "EntitlementManagement.Read.All")
+        rows.append(("UC-14", "JIT Entra Access Packages", v14p, m14p))
+    elif st("UC-14_accessPackages") == 200:
         ap = vals("UC-14_accessPackages")
         ap_pols = vals("UC-14_apPolicies") if st("UC-14_apPolicies") == 200 else []
         agent_ap_ids = set()
@@ -350,7 +371,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
             ap_exp = sum(1 for a in ap_asg if str(a.get("state", "")).lower() == "expired")
             rows.append(("UC-14", "JIT Entra Access Packages", "PASS", f"{len(agent_ap_ids)} agent-targeted packages ({len(ap)} total); assignments: {ap_deliv} provisioned, {ap_exp} expired"))
     else:
-        rows.append(("UC-14", "JIT Entra Access Packages", "FAIL", f"HTTP {st('UC-14_accessPackages')}"))
+        v14, m14 = perm_or_fail(st("UC-14_accessPackages"), "EntitlementManagement.Read.All")
+        rows.append(("UC-14", "JIT Entra Access Packages", v14, m14))
 
     # UC-15: Real-time Defender pre_mcp_call
     rows.append(("UC-15", "Real-time pre_mcp_call check", "GATEWAY", "Test inline Agent Tools Threat Protection via MCP gateway"))
@@ -376,7 +398,9 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-17", "Network (GSA) & device posture", "PASS", f"{gsa_en}/{len(gsa)} GSA profiles enabled; {comp}/{len(devs)} compliant devices"))
     else:
-        rows.append(("UC-17", "Network (GSA) & device posture", "FAIL", f"GSA HTTP {st('UC-17_gsaProfiles')} / Intune HTTP {st('UC-17_intuneDevices')}"))
+        c17 = st("UC-17_gsaProfiles") if st("UC-17_gsaProfiles") != 200 else st("UC-17_intuneDevices")
+        v17, m17 = perm_or_fail(c17, "NetworkAccess.Read.All / DeviceManagementManagedDevices.Read.All")
+        rows.append(("UC-17", "Network (GSA) & device posture", v17, m17))
 
     # UC-18: External AI platforms
     rows.append(("UC-18", "External AI platforms", "PORTAL UI", "Configure external cloud connectors in Agent 365 portal"))
@@ -391,10 +415,9 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
     if st("UC-20_ediscoveryCases") == 200:
         ed = vals("UC-20_ediscoveryCases")
         rows.append(("UC-20", "Purview Audit & eDiscovery", "PASS", f"{len(ed)} eDiscovery cases"))
-    elif st("UC-20_ediscoveryCases") == 401:
-        rows.append(("UC-20", "Purview Audit & eDiscovery", "GAP", "HTTP 401: Register SP in Purview (Connect-IPPSSession, see README)"))
     else:
-        rows.append(("UC-20", "Purview Audit & eDiscovery", "FAIL", f"HTTP {st('UC-20_ediscoveryCases')}"))
+        v20, m20 = perm_or_fail(st("UC-20_ediscoveryCases"), "Compliance Administrator role or eDiscovery.Read.All")
+        rows.append(("UC-20", "Purview Audit & eDiscovery", v20, m20))
 
     return rows
 

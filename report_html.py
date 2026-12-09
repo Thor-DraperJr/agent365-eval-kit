@@ -40,6 +40,8 @@ def _badge_cls(verdict: str) -> str:
         return "ready"
     if v == "GAP":
         return "gap"
+    if v == "NO PERMISSION":
+        return "noperm"
     if v == "FAIL":
         return "fail"
     return "portal"
@@ -57,6 +59,7 @@ def render_html(
     ready = sum(1 for r in rows if r[2] == "READY")
     gaps = [r for r in rows if r[2] == "GAP"]
     manual = sum(1 for r in rows if r[2] in ("PORTAL UI", "GATEWAY"))
+    noperm = sum(1 for r in rows if r[2] == "NO PERMISSION")
     failed = sum(1 for r in rows if r[2] == "FAIL")
 
     audit = report.get("agentRiskAudit") or {}
@@ -286,6 +289,7 @@ def render_html(
   .pill.pass {{ background:#dcfce7; color:#166534; }}
   .pill.ready {{ background:#e0f2fe; color:#075985; }}
   .pill.gap {{ background:#fee2e2; color:#991b1b; }}
+  .pill.noperm {{ background:#f3e8ff; color:#6b21a8; }}
   .pill.fail {{ background:#fecaca; color:#7f1d1d; }}
   .pill.portal {{ background:#fef9c3; color:#854d0e; }}
   .sub {{ font-size:0.78rem; color:var(--muted); margin-top:4px; }}
@@ -309,6 +313,7 @@ def render_html(
     <div class="kpi ready"><div class="num">{ready}</div><div class="lbl">Ready (Starter Live)</div></div>
     <div class="kpi gap"><div class="num">{len(gaps)}</div><div class="lbl">Actionable Gaps</div></div>
     <div class="kpi portal"><div class="num">{manual}</div><div class="lbl">Portal / Gateway</div></div>
+    <div class="kpi"><div class="num" style="color:#6b21a8;">{noperm}</div><div class="lbl">No Permission</div></div>
     <div class="kpi"><div class="num">{failed}</div><div class="lbl">API Errors</div></div>
   </section>
   {delta_html}
