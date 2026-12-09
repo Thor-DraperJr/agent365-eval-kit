@@ -245,41 +245,37 @@ def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, durati
         print(f"[DRYRUN] Would create Assignment Policy ({duration_days}d expiry, approver={approver_user_id}): {policy_name}")
         return
     payload = {
-        "accessPackageId": ap_id,
         "displayName": policy_name,
-        "description": f"PoV template: {duration_days}-day time-bound access with mandatory approval.",
-        "durationInDays": duration_days,
-        "canExtend": duration_days >= 30,
+        "description": f"PoV template: {duration_days}-day time-bound agent access with mandatory approval.",
+        "allowedTargetScope": "allDirectoryAgentIdentities",
+        "specificAllowedTargets": [],
+        "expiration": {"type": "afterDuration", "duration": f"P{duration_days}D"},
         "requestorSettings": {
-            "scopeType": "AllExistingDirectorySubjects",
-            "acceptRequests": True,
-            "allowedRequestors": [],
+            "enableTargetsToSelfAddAccess": True,
+            "enableTargetsToSelfUpdateAccess": duration_days >= 30,
+            "enableTargetsToSelfRemoveAccess": True,
         },
         "requestApprovalSettings": {
-            "isApprovalRequired": True,
-            "isApprovalRequiredForExtension": True,
-            "isRequestorJustificationRequired": True,
-            "approvalMode": "SingleStage",
-            "approvalStages": [
+            "isApprovalRequiredForAdd": True,
+            "isApprovalRequiredForUpdate": True,
+            "stages": [
                 {
-                    "approvalStageTimeOutInDays": 7 if duration_days >= 30 else 1,
+                    "durationBeforeAutomaticDenial": "P7D" if duration_days >= 30 else "P1D",
                     "isApproverJustificationRequired": True,
                     "isEscalationEnabled": False,
-                    "escalationTimeInMinutes": 0,
                     "primaryApprovers": [
                         {
                             "@odata.type": "#microsoft.graph.singleUser",
-                            "isBackup": False,
-                            "id": approver_user_id,
+                            "userId": approver_user_id,
                             "description": "PoV Primary Approver",
                         }
                     ],
-                    "escalationApprovers": [],
                 }
             ],
         },
+        "accessPackage": {"id": ap_id},
     }
-    st, resp = req("POST", "https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies", headers, payload)
+    st, resp = req("POST", "https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/assignmentPolicies", headers, payload)
     if st >= 300:
         print(f"[WARN]   Assignment Policy '{policy_name}' returned HTTP {st} (add policy in Entra Portal > Entitlement Management): {str(resp)[:260]}")
         return
