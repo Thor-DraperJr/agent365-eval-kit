@@ -1,15 +1,42 @@
-"""Certificate-backed app-only Microsoft Entra token helper."""
+"""Certificate-backed app-only Microsoft Entra token helper and shared Graph HTTP client."""
+from __future__ import annotations
+
 import base64
 import os
 import time
 import uuid
 from pathlib import Path
+
 import jwt
 import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
 REQUIRED_ENV_VARS = ("A365_TENANT_ID", "A365_CLIENT_ID", "A365_CERT_PATH", "A365_KEY_PATH")
+
+# Official Microsoft Entra Lifecycle Workflow taskDefinitionIds for Agent Sponsor governance
+AGENT_SPONSOR_TASK_IDS: frozenset[str] = frozenset({
+    "b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a",  # Transfer agent sponsorship to manager
+    "b8c4e1f9-3a7d-4b2e-9c5f-8d6a9b1c2e3f",  # Notify manager of sponsor
+    "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",  # Notify cosponsors
+})
+
+_SESSION = requests.Session()
+
+
+def classify_origin(agent: dict) -> str:
+    """Classify an agentIdentity servicePrincipal by its originating platform/builder."""
+    tags = {str(t).lower() for t in (agent.get("tags") or [])}
+    dn = (agent.get("displayName") or "").lower()
+    if "copilotstudio" in tags or "powervirtualagents" in tags or "copilot studio" in dn:
+        return "Copilot Studio"
+    if "securitycopilot" in tags or "security copilot" in dn:
+        return "Security Copilot"
+    if "azureaifoundry" in tags or "foundry" in dn or "aifoundry" in tags:
+        return "Azure AI Foundry"
+    if "agenticapp" in tags or "microsoft365copilot" in tags or "m365" in dn:
+        return "Microsoft 365 / Agentic App"
+    return "Custom Blueprint / Other"
 
 
 def load_dotenv(env_path: Path | None = None) -> None:
@@ -36,7 +63,7 @@ def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
     if missing:
         raise RuntimeError(
             f"Missing required environment variable(s): {', '.join(missing)}. "
-            "Run 'python3 bootstrap_app.py --full' to generate .env, or export them manually."
+            "Run 'python3 bootstrap_app.py' to generate .env, or export them manually."
         )
 
     tenant_id = os.environ["A365_TENANT_ID"]
@@ -61,7 +88,7 @@ def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
         algorithm="RS256",
         headers={"x5t": x5t},
     )
-    resp = requests.post(
+    resp = _SESSION.post(
         token_url,
         data={
             "client_id": client_id,
@@ -79,3 +106,78 @@ def get_graph_token(scope: str = "https://graph.microsoft.com/.default") -> str:
             detail = resp.text[:400]
         raise RuntimeError(f"Entra token request failed (HTTP {resp.status_code}) for scope '{scope}': {detail}")
     return resp.json()["access_token"]
+
+
+def graph_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    json_body: dict | None = None,
+    *,
+    timeout: int = 30,
+    retries: int = 3,
+) -> dict:
+    """Execute a Graph/Defender HTTP request with 429/503/504 backoff and safe error capture."""
+    for attempt in range(retries):
+        try:
+            resp = _SESSION.request(method, url, headers=headers, json=json_body, timeout=timeout)
+        except requests.RequestException as exc:
+            if attempt < retries - 1:
+                time.sleep(min(2 ** attempt, 5))
+                continue
+            return {"status": 0, "body": str(exc)}
+
+        if resp.status_code in (429, 503, 504) and attempt < retries - 1:
+            ra = resp.headers.get("Retry-After")
+            try:
+                wait_s = min(max(int(ra), 1), 15) if ra else min(2 ** attempt, 8)
+            except ValueError:
+                wait_s = min(2 ** attempt, 8)
+            time.sleep(wait_s)
+            continue
+
+        try:
+            body: object = resp.json() if resp.text else {}
+        except Exception:
+            body = resp.text[:1000]
+        return {"status": resp.status_code, "body": body}
+
+    return {"status": 0, "body": "Exhausted retries"}
+
+
+def graph_get_all(
+    url: str,
+    headers: dict[str, str],
+    *,
+    timeout: int = 30,
+    max_pages: int = 25,
+) -> dict:
+    """Follow @odata.nextLink pagination up to max_pages, preserving non-200 error status."""
+    items: list = []
+    next_url: str | None = url
+    pages = 0
+    truncated = False
+    while next_url:
+        if pages >= max_pages:
+            truncated = True
+            break
+        res = graph_request("GET", next_url, headers, timeout=timeout)
+        if res["status"] != 200:
+            if pages == 0:
+                return res
+            truncated = True
+            break
+        body = res.get("body")
+        if not isinstance(body, dict):
+            return res
+        val = body.get("value")
+        if isinstance(val, list):
+            items.extend(val)
+        else:
+            return res
+        next_url = body.get("@odata.nextLink")
+        pages += 1
+    out: dict = {"value": items}
+    if truncated:
+        out["truncated"] = True
+    return {"status": 200, "body": out}

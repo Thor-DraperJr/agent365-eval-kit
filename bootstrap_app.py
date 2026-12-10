@@ -67,6 +67,10 @@ def az_graph_json(
 
 def generate_self_signed_cert(cert_dir: Path, common_name: str, days: int) -> tuple[Path, Path, bytes]:
     cert_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cert_dir, 0o700)
+    except OSError:
+        pass
     cert_path = cert_dir / "app-cert.pem"
     key_path = cert_dir / "app-key.pem"
 
@@ -93,7 +97,9 @@ def generate_self_signed_cert(cert_dir: Path, common_name: str, days: int) -> tu
     )
 
     cert_path.write_bytes(cert_pem)
-    key_path.write_bytes(key_pem)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as kf:
+        kf.write(key_pem)
     try:
         os.chmod(key_path, 0o600)
     except OSError:
@@ -202,7 +208,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Preview resolved permissions without creating Entra objects")
     args = parser.parse_args()
 
-    AZ_BIN = shutil.which("az")
+    AZ_BIN = shutil.which("az") or shutil.which("az.cmd")
     if not AZ_BIN:
         sys.exit("ERROR: Azure CLI ('az') is required. Install from https://learn.microsoft.com/cli/azure/install-azure-cli and run 'az login --allow-no-subscriptions'.")
 

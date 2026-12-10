@@ -4,6 +4,7 @@
     "AgentIdentity.Read.All",
     "AgentIdentityBlueprint.Read.All",
     "AgentInstance.Read.All",
+    "Application.Read.All",
     "Policy.Read.All",
     "AuditLog.Read.All",
     "ThreatHunting.Read.All",

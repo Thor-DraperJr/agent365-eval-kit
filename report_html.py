@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 
 UC_DOCS: dict[str, tuple[str, str]] = {
     "UC-01": ("Agent Registry overview", "https://learn.microsoft.com/en-us/microsoft-agent-365/admin/agent-registry-overview"),
@@ -26,6 +27,23 @@ UC_DOCS: dict[str, tuple[str, str]] = {
     "UC-19": ("Business Analytics", "https://learn.microsoft.com/en-us/a365-business-analytics/introduction"),
     "UC-20": ("Purview Audit for AI", "https://learn.microsoft.com/en-us/purview/audit-copilot"),
 }
+
+
+def _body(report: dict, key: str) -> dict:
+    b = (report.get(key) or {}).get("body")
+    return b if isinstance(b, dict) else {}
+
+
+def _mcp_count(val: object) -> int:
+    if isinstance(val, list):
+        return len(val)
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            return len(parsed) if isinstance(parsed, list) else 0
+        except Exception:
+            return 0
+    return 0
 
 
 def _esc(val: object) -> str:
@@ -73,11 +91,11 @@ def render_html(
     gc = audit.get("group_cosponsor_count", 0)
     hr = len(audit.get("high_risk_agents") or [])
 
-    all_ag = ((report.get("UC-01_agentIdentities") or {}).get("body") or {}).get("value", [])
+    all_ag = _body(report, "UC-01_agentIdentities").get("value", [])
     en_ag = sum(1 for a in all_ag if a.get("accountEnabled") is True)
     dis_ag = sum(1 for a in all_ag if a.get("accountEnabled") is False)
     del_ag = [
-        d for d in (((report.get("UC-06_deletedAgentIdentities") or {}).get("body") or {}).get("value", []))
+        d for d in _body(report, "UC-06_deletedAgentIdentities").get("value", [])
         if d.get("@odata.type") == "#microsoft.graph.agentIdentity"
     ]
     del_cnt = len(del_ag)
@@ -135,13 +153,13 @@ def render_html(
     </section>"""
 
     # Pre-Enforcement Readiness (capability-based CA & Lifecycle detection — zero name matching)
-    ai_risks_all = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", [])
+    ai_risks_all = _body(report, "UC-04_agentsInfoRisks").get("results", [])
     dormant_cnt = sum(int(r.get("Count", 0)) for r in ai_risks_all if "dormant" in str(r.get("RiskTitle", "")).lower())
-    custom_bp = len((report.get("UC-01_agentBlueprints", {}).get("body") or {}).get("value", []))
+    custom_bp = len(_body(report, "UC-01_agentBlueprints").get("value", []))
 
     # Capability-matched agent CA policies from UC-03 (by clientApplications.includeAgentIdServicePrincipals / agentIdRiskLevels)
     agent_ca_cov = report.get("agentCaCoverage") or {}
-    agent_ca_names = {p.get("displayName") for p in (agent_ca_cov.get("policies") or []) if p.get("displayName")}
+    agent_ca_names = {n for n in (agent_ca_cov.get("names") or []) if n} | {p.get("displayName") for p in (agent_ca_cov.get("policies") or []) if isinstance(p, dict) and p.get("displayName")}
     ro_sum = report.get("caReportOnlySummary") or {}
     ro_pols = ro_sum.get("policies") or []
     ro_sampled = ro_sum.get("signInsSampled", 0)
@@ -194,10 +212,10 @@ def render_html(
 
     # Compact technical Defender AgentsInfo + LocalAgents + Top Alerts snippet card
     def_html = ""
-    ai_plat = (report.get("UC-04_agentsInfoPlatforms", {}).get("body") or {}).get("results", [])
-    ai_risks = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", [])
-    top_alerts = (report.get("UC-04_defenderHunting", {}).get("body") or {}).get("results", [])
-    la_list = (report.get("UC-08_localAgents", {}).get("body") or {}).get("results", [])
+    ai_plat = _body(report, "UC-04_agentsInfoPlatforms").get("results", [])
+    ai_risks = _body(report, "UC-04_agentsInfoRisks").get("results", [])
+    top_alerts = _body(report, "UC-04_defenderHunting").get("results", [])
+    la_list = _body(report, "UC-08_localAgents").get("results", [])
     if ai_plat or ai_risks or top_alerts or la_list:
         plat_rows = "".join(
             f"<tr><td>{_esc(r.get('Platform') or 'Unknown')}</td><td><strong>{_esc(r.get('Agents', 0))}</strong></td><td>{_esc(r.get('WithEntraId', 0))}</td><td>{_esc(r.get('WithMcp', 0))}</td></tr>"
@@ -212,7 +230,7 @@ def render_html(
             for r in top_alerts[:5]
         )
         la_trs = "".join(
-            f"<tr><td><strong>{_esc(r.get('Name'))}</strong></td><td>{_esc(r.get('Version'))}</td><td>{_esc(r.get('LifecycleStatus') or 'Active')}</td><td>{_esc(r.get('Model'))}</td><td>{len(r.get('McpServers') or [])}</td></tr>"
+            f"<tr><td><strong>{_esc(r.get('Name'))}</strong></td><td>{_esc(r.get('Version'))}</td><td>{_esc(r.get('LifecycleStatus') or 'Active')}</td><td>{_esc(r.get('Model'))}</td><td>{_mcp_count(r.get('McpServers'))}</td></tr>"
             for r in la_list[:6]
         )
         la_block = (
