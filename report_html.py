@@ -275,64 +275,91 @@ def render_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Microsoft Agent 365 Proof of Value Report</title>
+<title>Microsoft Agent 365 Evaluation Kit</title>
 <style>
-  :root {{ --bg:#f8fafc; --card:#ffffff; --ink:#0f172a; --muted:#475569; --border:#e2e8f0; --accent:#0369a1; }}
+  :root {{
+    --bg:#f5f5f5; --card:#ffffff; --subtle:#faf9f8; --ink:#242424; --muted:#616161;
+    --border:#e1dfdd; --brand:#0f6cbd; --brand-dark:#115ea3; --violet:#5c2d91; --teal:#008272;
+  }}
   * {{ box-sizing:border-box; }}
-  body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }}
-  .wrap {{ max-width:1180px; margin:0 auto; padding:28px 20px 48px; }}
-  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:20px; border-bottom:2px solid var(--border); padding-bottom:14px; }}
-  h1 {{ margin:0; font-size:1.65rem; letter-spacing:-0.01em; }}
-  .meta {{ color:var(--muted); font-size:0.88rem; margin-top:4px; }}
-  .btn {{ background:var(--ink); color:#fff; border:none; border-radius:6px; padding:8px 14px; font-size:0.85rem; cursor:pointer; }}
-  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:18px; }}
-  .kpi {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }}
-  .kpi .num {{ font-size:1.75rem; font-weight:700; line-height:1.1; }}
-  .kpi .lbl {{ font-size:0.78rem; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin-top:4px; }}
-  .kpi.pass .num {{ color:#15803d; }} .kpi.ready .num {{ color:#0369a1; }} .kpi.gap .num {{ color:#b91c1c; }} .kpi.portal .num {{ color:#a16207; }}
+  body {{ margin:0; font-family:'Segoe UI Variable','Segoe UI',-apple-system,BlinkMacSystemFont,Roboto,sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }}
+  .ribbon {{ height:4px; background:linear-gradient(90deg,#0078d4 0%,#5c2d91 55%,#00b7c3 100%); }}
+  .wrap {{ max-width:1180px; margin:0 auto; padding:24px 20px 48px; }}
+  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; margin-bottom:20px; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:18px 22px; box-shadow:0 1px 2px rgba(0,0,0,0.06); }}
+  .brand-row {{ display:flex; align-items:center; gap:14px; }}
+  .ms-mark {{ flex-shrink:0; }}
+  .title-row {{ display:flex; align-items:center; flex-wrap:wrap; gap:10px; }}
+  h1 {{ margin:0; font-size:1.5rem; font-weight:600; letter-spacing:-0.01em; color:var(--ink); }}
+  .a365-tag {{ display:inline-block; background:#ebf3fc; color:var(--brand-dark); border:1px solid #cfe4fa; border-radius:4px; padding:2px 8px; font-size:0.74rem; font-weight:600; letter-spacing:0.02em; }}
+  .meta {{ color:var(--muted); font-size:0.84rem; margin-top:4px; }}
+  .btn {{ background:var(--brand); color:#fff; border:none; border-radius:4px; padding:8px 16px; font-size:0.85rem; font-weight:600; cursor:pointer; }}
+  .btn:hover {{ background:var(--brand-dark); }}
+  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }}
+  .kpi {{ background:var(--subtle); border:1px solid var(--border); border-top:3px solid var(--border); border-radius:6px; padding:12px 14px; }}
+  .kpi.pass {{ border-top-color:#107c10; }} .kpi.ready {{ border-top-color:#0f6cbd; }} .kpi.gap {{ border-top-color:#c50f1f; }}
+  .kpi.portal {{ border-top-color:#8a5300; }} .kpi.noperm {{ border-top-color:#5c2d91; }} .kpi.err {{ border-top-color:#616161; }}
+  .kpi .num {{ font-size:1.7rem; font-weight:600; line-height:1.1; }}
+  .kpi .lbl {{ font-size:0.78rem; font-weight:600; color:var(--ink); margin-top:4px; }}
+  .kpi.pass .num {{ color:#107c10; }} .kpi.ready .num {{ color:#0f6cbd; }} .kpi.gap .num {{ color:#c50f1f; }}
+  .kpi.portal .num {{ color:#8a5300; }} .kpi.noperm .num {{ color:#5c2d91; }} .kpi.err .num {{ color:#424242; }}
   .inv-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }}
-  .inv-box {{ background:#f8fafc; border:1px solid var(--border); border-radius:8px; padding:12px 14px; }}
-  .inv-num {{ font-size:1.45rem; font-weight:700; line-height:1.15; }}
-  .inv-num.ok {{ color:#15803d; }} .inv-num.bad {{ color:#b91c1c; }}
+  .inv-box {{ background:var(--subtle); border:1px solid var(--border); border-radius:6px; padding:12px 14px; }}
+  .inv-num {{ font-size:1.45rem; font-weight:600; line-height:1.15; color:var(--ink); }}
+  .inv-num.ok {{ color:#107c10; }} .inv-num.bad {{ color:#c50f1f; }}
   .inv-lbl {{ font-size:0.78rem; font-weight:600; color:var(--ink); margin-top:3px; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:18px; }}
-  .gap-card {{ border-left:4px solid #dc2626; background:#fef2f2; }}
-  h2 {{ margin:0 0 12px; font-size:1.12rem; }}
-  h3 {{ margin:0 0 6px; font-size:0.95rem; color:var(--accent); }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:18px 20px; margin-bottom:16px; box-shadow:0 1px 2px rgba(0,0,0,0.05); }}
+  .gap-card {{ border-left:4px solid #c50f1f; background:#fdf3f4; }}
+  h2 {{ margin:0 0 12px; font-size:1.06rem; font-weight:600; color:var(--ink); }}
+  h3 {{ margin:0 0 6px; font-size:0.92rem; font-weight:600; color:var(--brand-dark); }}
   .story-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }}
-  table {{ width:100%; border-collapse:collapse; font-size:0.86rem; }}
+  table {{ width:100%; border-collapse:collapse; font-size:0.85rem; }}
   th, td {{ text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); vertical-align:top; }}
-  th {{ font-size:0.76rem; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted); background:#f8fafc; }}
-  .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:700; white-space:nowrap; }}
-  .pill.pass {{ background:#dcfce7; color:#166534; }}
-  .pill.ready {{ background:#e0f2fe; color:#075985; }}
-  .pill.gap {{ background:#fee2e2; color:#991b1b; }}
-  .pill.noperm {{ background:#f3e8ff; color:#6b21a8; }}
-  .pill.fail {{ background:#fecaca; color:#7f1d1d; }}
-  .pill.portal {{ background:#fef9c3; color:#854d0e; }}
-  .sub {{ font-size:0.78rem; color:var(--muted); margin-top:4px; }}
-  code {{ background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:0.82rem; }}
-  a {{ color:var(--accent); text-decoration:none; }} a:hover {{ text-decoration:underline; }}
+  th {{ font-size:0.75rem; font-weight:600; text-transform:uppercase; letter-spacing:0.03em; color:var(--muted); background:var(--subtle); }}
+  .pill {{ display:inline-block; padding:2px 9px; border-radius:4px; font-size:0.73rem; font-weight:600; white-space:nowrap; }}
+  .pill.pass {{ background:#dff6dd; color:#107c10; }}
+  .pill.ready {{ background:#ebf3fc; color:#0f6cbd; }}
+  .pill.gap {{ background:#fdf3f4; color:#c50f1f; border:1px solid #f1bbbc; }}
+  .pill.noperm {{ background:#f4effa; color:#5c2d91; }}
+  .pill.fail {{ background:#fde7e9; color:#a4262c; }}
+  .pill.portal {{ background:#fff4ce; color:#8a5300; }}
+  .sub {{ font-size:0.77rem; color:var(--muted); margin-top:3px; }}
+  code {{ background:#f3f2f1; padding:1px 5px; border-radius:3px; font-size:0.81rem; color:#242424; }}
+  a {{ color:var(--brand); text-decoration:none; }} a:hover {{ text-decoration:underline; }}
   footer {{ text-align:center; color:var(--muted); font-size:0.8rem; margin-top:16px; }}
-  @media print {{ .btn {{ display:none; }} body {{ background:#fff; }} .card {{ break-inside:avoid; }} }}
+  @media print {{ .btn {{ display:none; }} body {{ background:#fff; }} .card, header {{ box-shadow:none; break-inside:avoid; }} }}
 </style>
 </head>
 <body>
+<div class="ribbon"></div>
 <div class="wrap">
   <header>
-    <div>
-      <h1>Microsoft Agent 365 Proof of Value Report</h1>
-      <div class="meta">Tenant: <code>{_esc(tenant_id)}</code> &middot; Run timestamp (UTC): <code>{_esc(run_at)}</code></div>
+    <div class="brand-row">
+      <svg class="ms-mark" width="34" height="34" viewBox="0 0 21 21" aria-label="Microsoft logo">
+        <rect x="1" y="1" width="9" height="9" fill="#f25022"/>
+        <rect x="11" y="1" width="9" height="9" fill="#7fba00"/>
+        <rect x="1" y="11" width="9" height="9" fill="#00a4ef"/>
+        <rect x="11" y="11" width="9" height="9" fill="#ffb900"/>
+      </svg>
+      <div>
+        <div class="title-row">
+          <h1>Microsoft Agent 365 Evaluation Kit</h1>
+          <span class="a365-tag">Agent 365 Governance &amp; Security</span>
+        </div>
+        <div class="meta">Tenant: <code>{_esc(tenant_id)}</code> &middot; Run timestamp (UTC): <code>{_esc(run_at)}</code></div>
+      </div>
     </div>
     <button class="btn" onclick="window.print()">Print / Save PDF</button>
   </header>
-  <section class="kpis">
-    <div class="kpi pass"><div class="num">{passed}</div><div class="lbl">Pass</div></div>
-    <div class="kpi ready"><div class="num">{ready}</div><div class="lbl">Ready (Starter Live)</div></div>
-    <div class="kpi gap"><div class="num">{len(gaps)}</div><div class="lbl">Actionable Gaps</div></div>
-    <div class="kpi portal"><div class="num">{manual}</div><div class="lbl">Portal / Gateway</div></div>
-    <div class="kpi"><div class="num" style="color:#6b21a8;">{noperm}</div><div class="lbl">No Permission</div></div>
-    <div class="kpi"><div class="num">{failed}</div><div class="lbl">API Errors</div></div>
+  <section class="card">
+    <h2>Evaluation Domains Reviewed ({len(rows)} Agent 365 Control Domains)</h2>
+    <div class="kpis">
+      <div class="kpi pass"><div class="num">{passed}</div><div class="lbl">Domains Passed</div><div class="sub">Controls verified live</div></div>
+      <div class="kpi ready"><div class="num">{ready}</div><div class="lbl">Domains Ready</div><div class="sub">Starter policy deployed</div></div>
+      <div class="kpi gap"><div class="num">{len(gaps)}</div><div class="lbl">Domains with Gaps</div><div class="sub">Remediation required</div></div>
+      <div class="kpi portal"><div class="num">{manual}</div><div class="lbl">Portal / Gateway</div><div class="sub">Manual UI verification</div></div>
+      <div class="kpi noperm"><div class="num">{noperm}</div><div class="lbl">No Permission</div><div class="sub">Missing Graph/API role</div></div>
+      <div class="kpi err"><div class="num">{failed}</div><div class="lbl">API Errors</div><div class="sub">Endpoint call failed</div></div>
+    </div>
   </section>
   {delta_html}
   {gaps_html}
