@@ -21,7 +21,13 @@ AGENT_SPONSOR_TASK_IDS: frozenset[str] = frozenset({
     "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",  # Notify cosponsors
 })
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from requests.adapters import HTTPAdapter
+
 _SESSION = requests.Session()
+_ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+_SESSION.mount("https://", _ADAPTER)
+_SESSION.mount("http://", _ADAPTER)
 
 
 def classify_origin(agent: dict) -> str:
@@ -150,7 +156,7 @@ def graph_get_all(
     headers: dict[str, str],
     *,
     timeout: int = 30,
-    max_pages: int = 25,
+    max_pages: int = 100,
 ) -> dict:
     """Follow @odata.nextLink pagination up to max_pages, preserving non-200 error status."""
     items: list = []
@@ -181,3 +187,72 @@ def graph_get_all(
     if truncated:
         out["truncated"] = True
     return {"status": 200, "body": out}
+
+
+def graph_batch(
+    requests_list: list[dict],
+    headers: dict[str, str],
+    *,
+    api_version: str = "beta",
+    batch_size: int = 20,
+    max_workers: int = 4,
+    timeout: int = 45,
+    retries: int = 4,
+    progress_cb=None,
+) -> dict[str, dict]:
+    """Execute Microsoft Graph JSON $batch calls (20 sub-requests/POST) with per-item 429 retry."""
+    if not requests_list:
+        return {}
+    batch_url = f"https://graph.microsoft.com/{api_version}/$batch"
+    chunks = [requests_list[i : i + batch_size] for i in range(0, len(requests_list), batch_size)]
+
+    def _run_chunk(chunk: list[dict]) -> dict[str, dict]:
+        pending = list(chunk)
+        out: dict[str, dict] = {}
+        for attempt in range(retries):
+            if not pending:
+                break
+            res = graph_request("POST", batch_url, headers, {"requests": pending}, timeout=timeout, retries=retries)
+            if res["status"] != 200 or not isinstance(res.get("body"), dict):
+                for item in pending:
+                    out[str(item["id"])] = {"status": int(res.get("status") or 0), "body": res.get("body")}
+                break
+            retry_items: list[dict] = []
+            req_by_id = {str(r["id"]): r for r in pending}
+            max_wait = 0
+            for sub in res["body"].get("responses") or []:
+                sid = str(sub.get("id", ""))
+                st = int(sub.get("status") or 0)
+                if st in (429, 503, 504) and attempt < retries - 1 and sid in req_by_id:
+                    retry_items.append(req_by_id[sid])
+                    ra = (sub.get("headers") or {}).get("Retry-After") or (sub.get("headers") or {}).get("retry-after")
+                    try:
+                        w = min(max(int(ra), 1), 15) if ra else min(2 ** attempt, 8)
+                    except ValueError:
+                        w = min(2 ** attempt, 8)
+                    max_wait = max(max_wait, w)
+                else:
+                    out[sid] = {"status": st, "body": sub.get("body")}
+            for sid, orig in req_by_id.items():
+                if sid not in out and orig not in retry_items:
+                    if attempt < retries - 1:
+                        retry_items.append(orig)
+                    else:
+                        out[sid] = {"status": 0, "body": "Missing batch sub-response"}
+            if retry_items:
+                time.sleep(max_wait or min(2 ** attempt, 8))
+            pending = retry_items
+        return out
+
+    results: dict[str, dict] = {}
+    done_reqs = 0
+    total_reqs = len(requests_list)
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futs = [pool.submit(_run_chunk, ch) for ch in chunks]
+        for fut in as_completed(futs):
+            part = fut.result()
+            results.update(part)
+            done_reqs += len(part)
+            if progress_cb:
+                progress_cb(done_reqs, total_reqs)
+    return results

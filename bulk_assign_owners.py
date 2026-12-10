@@ -50,13 +50,13 @@ def main() -> None:
     bps = {
         b["appId"]: b["displayName"]
         for b in graph_get_all(
-            f"{BASE}/applications/microsoft.graph.agentIdentityBlueprint?$select=id,appId,displayName",
+            f"{BASE}/applications/microsoft.graph.agentIdentityBlueprint?$select=id,appId,displayName&$top=999",
             headers,
         )
     }
 
     agents = graph_get_all(
-        f"{BASE}/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime,agentIdentityBlueprintId",
+        f"{BASE}/servicePrincipals/microsoft.graph.agentIdentity?$select=id,displayName,accountEnabled,createdDateTime,agentIdentityBlueprintId&$top=999",
         headers,
     )
 
