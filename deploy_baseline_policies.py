@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import time
 import requests
-from graph_auth import get_graph_token
+from graph_auth import get_graph_token, graph_get_all
 
 CA_HIGH_NAME = "AI-CA01-HighRisk"
 CA_MED_NAME = "AI-CA02-MedHighRisk"
@@ -88,7 +88,8 @@ def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | 
         raise
 
 def find_by_name(url: str, name: str, headers: dict) -> list[dict]:
-    st, data = req("GET", url, headers)
+    res = graph_get_all(url, headers, timeout=30, max_pages=25)
+    st, data = res["status"], res.get("body")
     if st != 200 or not isinstance(data, dict):
         raise RuntimeError(f"GET {url} failed (HTTP {st}): {data}")
     return [x for x in data.get("value", []) if x.get("displayName") == name]
@@ -136,7 +137,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
                 "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
                 "scope": {
                     "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
-                    "rule": f"department eq '{pilot_dept}'",
+                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
                 },
                 "trigger": {
                     "@odata.type": "#microsoft.graph.identityGovernance.timeBasedAttributeTrigger",
@@ -187,7 +188,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
                 "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
                 "scope": {
                     "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
-                    "rule": f"department eq '{pilot_dept}'",
+                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
                 },
                 "trigger": {
                     "@odata.type": "#microsoft.graph.identityGovernance.attributeChangeTrigger",

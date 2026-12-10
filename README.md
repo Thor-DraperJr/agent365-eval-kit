@@ -11,11 +11,11 @@ Run these scripts from **any local workstation (macOS, Linux, Windows PowerShell
 5. **`graph_auth.py`** - Certificate-backed RS256 client-assertion helper (`x5t` SHA-1 thumbprint, zero client secrets) with automatic `.env` loading.
 6. **`deploy_baseline_policies.py`** - Non-disruptively deploys (in safe report-only/draft mode) or deletes the non-disruptive `AI-*` Agent 365 PoV templates: 2 report-only Agent CA policies (`AI-CA01-HighRisk`, `AI-CA02-MedHighRisk`), 2 draft Sponsor Lifecycle Workflows (`AI-LW01-SponsorLeaver`, `AI-LW02-SponsorMover`), dedicated Agent Catalog (`AI-Agents`) with 2-tier Access Packages (`AI-AP01-Std-90d`, `AI-AP02-JIT-24h` + auto-approver Assignment Policies), and starter GSA MCP Firewall policies (`AI-MCP01-Policy`, `AI-TLS01-MCP`, `AI-GSA01-MCP`).
 7. **`pov_controls.py`** - Active enforcement validation with auto-cleanup: `UC-02` sponsorless-agent negative test, `UC-06` sandbox create/disable/delete kill-switch proof, and `UC-11`/`UC-16` tagged OTLP span routing.
-8. **`permissions.json`** - Strictly read-only default permission matrix (16 `.Read.All` Microsoft Graph roles + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
+8. **`permissions.json`** - Strictly read-only default permission matrix (17 `.Read.All` Microsoft Graph roles (including `Application.Read.All`) + `Agent365.Observability.OtelWrite`), with optional write roles behind `--with-write`.
 
 ## Quick start (read-only by default, <5 minutes)
 
-By default, `bootstrap_app.py` requests **strictly read-only** Microsoft Graph roles (`16x *.Read.All`) plus `Agent365.Observability.OtelWrite` (zero write permissions in Entra) so security teams can get fast approval without Change Advisory Board delays.
+By default, `bootstrap_app.py` requests **strictly read-only** Microsoft Graph roles (`17x *.Read.All`) plus `Agent365.Observability.OtelWrite` (zero write permissions in Entra) so security teams can get fast approval without Change Advisory Board delays.
 
 ```bash
 pip install -r requirements.txt
@@ -25,7 +25,7 @@ az login --tenant "<your-tenant-guid>" --allow-no-subscriptions
 python3 bootstrap_app.py
 
 # 2. Run the full evaluation + live UC-11 OTel span check in one command
-#    Prints an executive scorecard and saves both evidence.json and evidence.md
+#    Prints an executive scorecard and saves evidence.json, evidence.md, and evidence.html (supports --compare before.json)
 python3 eval_a365.py --probe-otel --out evidence.json
 
 # 3. Audit ownerless and sponsorless agents (read-only dry-run)
@@ -54,11 +54,11 @@ python3 deploy_baseline_policies.py --unassign-agent "<agent-sp-object-id>"
 # Run active enforcement proof (UC-02 sponsor gate, UC-06 kill-switch, UC-11/UC-16 OTel)
 python3 pov_controls.py --sponsor-user-id "<entra-user-object-id>"
 
-# Cleanly remove all A365-PoV baseline policies after validation
+# Cleanly remove all AI-* starter policies after validation
 python3 deploy_baseline_policies.py --delete
 ```
 
-**Note on `UC-20` (`ediscoveryCases`)**: Microsoft Purview eDiscovery enforces its own data-plane RBAC in addition to Graph `eDiscovery.Read.All`. A brand-new least-privilege Service Principal will return `HTTP 200` on all other 16 checks immediately and `HTTP 401` on `UC-20_ediscoveryCases` until you register its Enterprise Application Object ID in Security & Compliance PowerShell (`Connect-IPPSSession` -> `New-ServicePrincipal -AppId <appId> -ObjectId <spObjectId>`, `Add-RoleGroupMember -Identity "eDiscoveryManager" -Member <spObjectId>`, `Add-eDiscoveryCaseAdmin -User <spObjectId>`).
+**Note on `UC-20` (`ediscoveryCases`)**: Microsoft Purview eDiscovery enforces its own data-plane RBAC in addition to Graph `eDiscovery.Read.All`. A brand-new least-privilege Service Principal will return `HTTP 200` on all other Graph, Defender, and OTel checks immediately and `HTTP 401` on `UC-20_ediscoveryCases` until you register its Enterprise Application Object ID in Security & Compliance PowerShell (`Connect-IPPSSession` -> `New-ServicePrincipal -AppId <appId> -ObjectId <spObjectId>`, `Add-RoleGroupMember -Identity "eDiscoveryManager" -Member <spObjectId>`, `Add-eDiscoveryCaseAdmin -User <spObjectId>`).
 
 If your tenant blocks CLI admin consent via PIM or Conditional Access, pass `--browser-consent` (or use the tenant-scoped consent URL printed by `bootstrap_app.py`) so an admin can approve the requested permissions in one click.
 

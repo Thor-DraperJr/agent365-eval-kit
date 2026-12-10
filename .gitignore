@@ -6,3 +6,8 @@ __pycache__/
 .env
 *evidence*.json
 *report*.json
+*evidence*.md
+*evidence*.html
+*report*.md
+*report*.html
+.venv/
