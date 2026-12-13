@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Offline unit tests for agent365-eval-kit (zero live tenant or network calls)."""
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+import bulk_assign_owners
+import eval_a365
+import graph_auth
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload=None, headers: dict | None = None):
+        self.status_code = status_code
+        self._payload = payload
+        self.headers = headers or {}
+        self.text = "" if payload is None else "ok"
+
+    def json(self):
+        return self._payload
+
+
+class GraphAuthTests(unittest.TestCase):
+    def test_graph_request_retries_on_429_with_retry_after(self):
+        responses = [
+            _FakeResponse(429, {"error": "throttled"}, headers={"Retry-After": "1"}),
+            _FakeResponse(200, {"value": [{"id": "a1"}]}),
+        ]
+        with mock.patch.object(graph_auth._SESSION, "request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+            res = graph_auth.graph_request("GET", "https://graph.microsoft.com/beta/test", {}, retries=3)
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(res["body"], {"value": [{"id": "a1"}]})
+        self.assertEqual(req_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(1)
+
+    def test_graph_batch_retries_only_throttled_subrequests(self):
+        calls: list[list[str]] = []
+
+        def fake_graph_request(method, url, headers, json_body=None, **kwargs):
+            assert json_body is not None
+            req_ids = [r["id"] for r in json_body["requests"]]
+            calls.append(req_ids)
+            if len(calls) == 1:
+                return {
+                    "status": 200,
+                    "body": {
+                        "responses": [
+                            {"id": "r1", "status": 200, "body": {"value": [{"id": "u1"}]}},
+                            {"id": "r2", "status": 429, "headers": {"Retry-After": "1"}, "body": {"error": "busy"}},
+                        ]
+                    },
+                }
+            return {
+                "status": 200,
+                "body": {
+                    "responses": [
+                        {"id": "r2", "status": 200, "body": {"value": []}},
+                    ]
+                },
+            }
+
+        reqs = [
+            {"id": "r1", "method": "GET", "url": "/servicePrincipals/1/owners"},
+            {"id": "r2", "method": "GET", "url": "/servicePrincipals/2/owners"},
+        ]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=fake_graph_request), \
+             mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1)
+
+        self.assertEqual(calls, [["r1", "r2"], ["r2"]])
+        self.assertEqual(res["r1"]["status"], 200)
+        self.assertEqual(res["r2"]["status"], 200)
+        sleep_mock.assert_called_once_with(1)
+
+    def test_classify_origin_maps_platforms(self):
+        self.assertEqual(graph_auth.classify_origin({"displayName": "HR Copilot Studio Bot"}), "Copilot Studio")
+        self.assertEqual(graph_auth.classify_origin({"displayName": "SOC", "tags": ["SecurityCopilot"]}), "Security Copilot")
+        self.assertEqual(graph_auth.classify_origin({"displayName": "Foundry Analyst"}), "Azure AI Foundry")
+        self.assertEqual(graph_auth.classify_origin({"displayName": "Custom Ops Agent"}), "Custom Blueprint / Other")
+
+
+class BulkAssignOwnersTests(unittest.TestCase):
+    def test_audit_uses_batch_reuses_sponsors_and_does_not_misclassify_errors(self):
+        agents = [
+            {"id": "a1", "displayName": "Copilot Studio Helper", "agentIdentityBlueprintId": "bp1"},
+            {"id": "a2", "displayName": "Foundry Worker", "agentIdentityBlueprintId": "bp2"},
+            {"id": "a3", "displayName": "Errored Agent", "agentIdentityBlueprintId": "bp2"},
+        ]
+        bps = {"bp1": "Copilot BP", "bp2": "Foundry BP"}
+
+        def fake_batch(reqs, headers, **kwargs):
+            # Exactly 2 GETs per agent (owners + sponsors), never a 3rd GET for cosponsor group
+            self.assertEqual(len(reqs), len(agents) * 2)
+            return {
+                "o0": {"status": 200, "body": {"value": [{"id": "u1"}]}},
+                "s0": {"status": 200, "body": {"value": [{"id": "grp-1"}]}},
+                "o1": {"status": 200, "body": {"value": []}},
+                "s1": {"status": 200, "body": {"value": [{"id": "u2"}]}},
+                "o2": {"status": 403, "body": {"error": "forbidden"}},
+                "s2": {"status": 500, "body": {"error": "server"}},
+            }
+
+        with mock.patch.object(bulk_assign_owners, "graph_batch", side_effect=fake_batch):
+            res = bulk_assign_owners.audit_agent_assignments(agents, bps, {}, cosponsor_group_id="grp-1")
+
+        self.assertEqual([a["id"] for a in res["missing_owner"]], ["a2"])
+        self.assertEqual(res["missing_sponsor"], [])
+        self.assertEqual([a["id"] for a in res["missing_cosponsor_group"]], ["a2"])
+        self.assertEqual(len(res["errors"]), 2)
+        self.assertEqual({e["agent_id"] for e in res["errors"]}, {"a3"})
+
+    def test_apply_assignments_batches_posts_and_reports_failures(self):
+        a1 = {"id": "a1", "displayName": "Agent One"}
+        a2 = {"id": "a2", "displayName": "Agent Two"}
+        captured: list[dict] = []
+
+        def fake_batch(reqs, headers, **kwargs):
+            captured.extend(reqs)
+            return {
+                "wo0": {"status": 204, "body": {}},
+                "ws0": {"status": 204, "body": {}},
+                "wg0": {"status": 400, "body": {"error": "already exists"}},
+            }
+
+        with mock.patch.object(bulk_assign_owners, "graph_batch", side_effect=fake_batch):
+            out = bulk_assign_owners.apply_assignments(
+                missing_owner=[a1],
+                missing_sponsor=[a2],
+                missing_cosponsor_group=[a2],
+                headers={},
+                target_user_id="user-1",
+                cosponsor_group_id="grp-1",
+            )
+
+        self.assertEqual(len(captured), 3)
+        self.assertEqual(captured[0]["url"], "/servicePrincipals/a1/owners/$ref")
+        self.assertEqual(captured[1]["url"], "/servicePrincipals/a2/microsoft.graph.agentIdentity/sponsors/$ref")
+        self.assertEqual(captured[2]["body"]["@odata.id"], "https://graph.microsoft.com/v1.0/groups/grp-1")
+        self.assertEqual(out["succeeded"], 2)
+        self.assertEqual(len(out["failed"]), 1)
+        self.assertEqual(out["failed"][0]["status"], 400)
+
+
+class EvalA365Tests(unittest.TestCase):
+    def test_analyze_agent_ca_coverage(self):
+        policies = [
+            {
+                "displayName": "CA-Agent-Enforced",
+                "state": "enabled",
+                "conditions": {"clientApplications": {"includeAgentIdServicePrincipals": ["All"]}},
+            },
+            {
+                "displayName": "CA-Agent-ReportOnly",
+                "state": "enabledForReportingButNotEnforced",
+                "conditions": {"agentIdRiskLevels": ["high"]},
+            },
+            {
+                "displayName": "CA-Human-Only",
+                "state": "enabled",
+                "conditions": {"users": {"includeUsers": ["All"]}},
+            },
+        ]
+        cov = eval_a365.analyze_agent_ca_coverage(policies)
+        self.assertEqual(cov["total_ca_policies"], 3)
+        self.assertEqual(cov["agent_ca_policies"], 2)
+        self.assertEqual(cov["agent_ca_enforced"], 1)
+        self.assertEqual(cov["agent_ca_report_only"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
