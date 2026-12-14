@@ -24,8 +24,7 @@ import argparse
 import shutil
 import subprocess
 import time
-import requests
-from graph_auth import get_graph_token, graph_get_all
+from graph_auth import get_graph_token, graph_get_all, graph_request
 
 CA_HIGH_NAME = "AI-CA01-HighRisk"
 CA_MED_NAME = "AI-CA02-MedHighRisk"
@@ -40,12 +39,15 @@ GSA_PROF_NAME = "AI-GSA01-MCP"
 
 
 def req(method: str, url: str, headers: dict, body: dict | None = None) -> tuple[int, dict | str]:
-    r = requests.request(method, url, headers=headers, json=body, timeout=25)
-    try:
-        data = r.json() if r.text else {}
-    except Exception:
-        data = r.text[:400]
-    return r.status_code, data
+    res = graph_request(method, url, headers, json_body=body, timeout=25)
+    raw = res.get("body")
+    return int(res.get("status") or 0), raw if isinstance(raw, (dict, str)) else {}
+
+
+def get_all(url: str, headers: dict) -> tuple[int, dict | str]:
+    res = graph_get_all(url, headers, timeout=30, max_pages=25)
+    raw = res.get("body")
+    return int(res.get("status") or 0), raw if isinstance(raw, (dict, str)) else {}
 
 
 
@@ -236,7 +238,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
 
 
 def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, duration_days: int, approver_user_id: str, apply: bool) -> None:
-    st, data = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap_id}'", headers)
+    st, data = get_all(f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap_id}'", headers)
     if st == 200 and isinstance(data, dict):
         for p in data.get("value", []):
             if p.get("displayName") == policy_name:
@@ -286,7 +288,7 @@ def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, durati
 
 def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
     """Deploy non-disruptive GSA MCP Firewall templates (default allow/bypass, profile disabled)."""
-    st_m, dm = req("GET", "https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", headers)
+    st_m, dm = get_all("https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", headers)
     if st_m in (403, 404):
         print(f"[SKIP]   GSA MCP Firewall API unavailable on this tenant (HTTP {st_m}); skipping AI-MCP01/TLS01/GSA01.")
         return
@@ -311,7 +313,7 @@ def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
         else:
             print(f"[CREATE] GSA MCP Policy (defaultAction=allow): {MCP_POL_NAME} (id={data.get('id')})")
 
-    st_t, dt = req("GET", "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", headers)
+    st_t, dt = get_all("https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", headers)
     if st_t == 200 and isinstance(dt, dict):
         existing_tls = [x for x in dt.get("value", []) if x.get("name") == TLS_POL_NAME]
         if existing_tls:
@@ -330,7 +332,7 @@ def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
             else:
                 print(f"[CREATE] GSA TLS Inspection Policy (defaultAction=bypass): {TLS_POL_NAME} (id={data.get('id')})")
 
-    st_p, dp_data = req("GET", "https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,priority,state", headers)
+    st_p, dp_data = get_all("https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,priority,state", headers)
     if st_p == 200 and isinstance(dp_data, dict):
         profs = dp_data.get("value", [])
         existing_prof = [x for x in profs if x.get("name") == GSA_PROF_NAME]
@@ -485,7 +487,7 @@ def delete_all(headers: dict) -> None:
     for ap_name in (AP_STD_NAME, AP_JIT_NAME):
         for ap in find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", ap_name, headers):
             # Delete any assignment policies attached to the package first
-            st_p, pdata = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap['id']}'", headers)
+            st_p, pdata = get_all(f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap['id']}'", headers)
             if st_p == 200 and isinstance(pdata, dict):
                 for pol in pdata.get("value", []):
                     req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies/{pol['id']}", headers)
@@ -500,7 +502,7 @@ def delete_all(headers: dict) -> None:
         ("https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", MCP_POL_NAME, "GSA MCP Policy"),
         ("https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", TLS_POL_NAME, "GSA TLS Policy"),
     ]:
-        st_g, dg = req("GET", ep, headers)
+        st_g, dg = get_all(ep, headers)
         if st_g == 200 and isinstance(dg, dict):
             base = ep.split("?")[0]
             for item in dg.get("value", []):

@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import bulk_assign_owners
+import deploy_baseline_policies
 import eval_a365
 import graph_auth
 
@@ -167,6 +168,63 @@ class EvalA365Tests(unittest.TestCase):
         self.assertEqual(cov["agent_ca_policies"], 2)
         self.assertEqual(cov["agent_ca_enforced"], 1)
         self.assertEqual(cov["agent_ca_report_only"], 1)
+
+    def test_detect_agent_lifecycle_workflows_uses_batch_and_matches_sponsor_tasks(self):
+        workflows = [
+            {"id": "wf-1", "displayName": "Sponsor Leaver", "category": "leaver", "isEnabled": False},
+            {"id": "wf-2", "displayName": "General Onboarding", "category": "joiner", "isEnabled": True},
+            {"id": "wf-3", "displayName": "Errored Workflow", "category": "mover", "isEnabled": False},
+        ]
+        captured: list[dict] = []
+
+        def fake_batch(reqs, headers, **kwargs):
+            captured.extend(reqs)
+            return {
+                "wf0": {
+                    "status": 200,
+                    "body": {
+                        "tasks": [
+                            {"taskDefinitionId": "B8F4C3D5-9E7A-4B1C-8F2D-6A5E8B9C7F4A"},
+                            {"taskDefinitionId": "00000000-0000-0000-0000-000000000000"},
+                        ]
+                    },
+                },
+                "wf1": {"status": 200, "body": {"tasks": [{"taskDefinitionId": "11111111-1111-1111-1111-111111111111"}]}},
+                "wf2": {"status": 500, "body": {"error": "server"}},
+            }
+
+        with mock.patch.object(eval_a365, "graph_batch", side_effect=fake_batch):
+            matched = eval_a365.detect_agent_lifecycle_workflows(workflows, {})
+
+        self.assertEqual(len(captured), 3)
+        self.assertEqual(captured[0]["url"], "/identityGovernance/lifecycleWorkflows/workflows/wf-1?$expand=tasks")
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["id"], "wf-1")
+        self.assertEqual(matched[0]["matchedAgentTaskIds"], ["b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a"])
+
+
+class DeployBaselinePoliciesTests(unittest.TestCase):
+    def test_req_delegates_to_shared_graph_request(self):
+        with mock.patch.object(
+            deploy_baseline_policies,
+            "graph_request",
+            return_value={"status": 201, "body": {"id": "pol-1"}},
+        ) as gr_mock:
+            st, data = deploy_baseline_policies.req("POST", "https://graph.microsoft.com/beta/test", {"Authorization": "Bearer x"}, {"name": "p"})
+        self.assertEqual((st, data), (201, {"id": "pol-1"}))
+        gr_mock.assert_called_once()
+
+    def test_deploy_gsa_mcp_templates_uses_paginated_lookup_and_skips_existing(self):
+        pages = [
+            {"status": 200, "body": {"value": [{"id": "m1", "name": deploy_baseline_policies.MCP_POL_NAME}]}},
+            {"status": 200, "body": {"value": [{"id": "t1", "name": deploy_baseline_policies.TLS_POL_NAME}]}},
+            {"status": 200, "body": {"value": [{"id": "p1", "name": deploy_baseline_policies.GSA_PROF_NAME, "state": "disabled"}]}},
+        ]
+        with mock.patch.object(deploy_baseline_policies, "graph_get_all", side_effect=pages) as get_all_mock, \
+             mock.patch.object(deploy_baseline_policies, "req") as req_mock:
+            deploy_baseline_policies.deploy_gsa_mcp_templates({}, apply=True)
+        self.assertEqual(get_all_mock.call_count, 3)
+        req_mock.assert_not_called()
 
 
 if __name__ == "__main__":
