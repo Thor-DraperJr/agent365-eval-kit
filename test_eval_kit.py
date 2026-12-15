@@ -145,6 +145,36 @@ class BulkAssignOwnersTests(unittest.TestCase):
         self.assertEqual(len(out["failed"]), 1)
         self.assertEqual(out["failed"][0]["status"], 400)
 
+    def test_export_audit_csv_writes_owned_and_ownerless_rows(self):
+        import csv
+        import os
+        import tempfile
+
+        agents = [
+            {"id": "a1", "displayName": "Owned Agent", "accountEnabled": True, "createdDateTime": "2026-12-01T00:00:00Z", "agentIdentityBlueprintId": "bp1"},
+            {"id": "a2", "displayName": "Ownerless Agent", "accountEnabled": True, "createdDateTime": "2026-12-02T00:00:00Z", "agentIdentityBlueprintId": "bp1"},
+        ]
+        bps = {"bp1": "Custom BP"}
+        fake_res = {
+            "o0": {"status": 200, "body": {"value": [{"id": "u1", "userPrincipalName": "alice@example.com"}]}},
+            "s0": {"status": 200, "body": {"value": [{"id": "u1", "userPrincipalName": "alice@example.com"}]}},
+            "o1": {"status": 200, "body": {"value": []}},
+            "s1": {"status": 200, "body": {"value": []}},
+        }
+        with mock.patch.object(bulk_assign_owners, "graph_batch", return_value=fake_res):
+            audit = bulk_assign_owners.audit_agent_assignments(agents, bps, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "agents.csv")
+            count = bulk_assign_owners.export_audit_csv(agents, path, audit["missing_owner"], audit["missing_sponsor"])
+            self.assertEqual(count, 2)
+            with open(path, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        self.assertEqual(rows[0]["owners"], "alice@example.com")
+        self.assertEqual(rows[0]["needs_owner"], "False")
+        self.assertEqual(rows[1]["owners"], "")
+        self.assertEqual(rows[1]["needs_owner"], "True")
+
 
 class EvalA365Tests(unittest.TestCase):
     def test_analyze_agent_ca_coverage(self):

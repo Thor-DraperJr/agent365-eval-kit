@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import time
 from graph_auth import get_graph_token, graph_batch, graph_get_all
 
@@ -78,13 +79,25 @@ def audit_agent_assignments(
 
         if r_own["status"] != 200 or not isinstance(r_own.get("body"), dict):
             errors.append({"agent_id": aid, "endpoint": "owners", "status": r_own["status"], "body": r_own.get("body")})
-        elif not (r_own["body"].get("value") or []):
-            missing_owner.append(a)
+            a["_owners"] = []
+        else:
+            own_vals = r_own["body"].get("value") or []
+            a["_owners"] = [
+                o.get("userPrincipalName") or o.get("displayName") or o.get("id") or ""
+                for o in own_vals
+            ]
+            if not own_vals:
+                missing_owner.append(a)
 
         if r_spn["status"] != 200 or not isinstance(r_spn.get("body"), dict):
             errors.append({"agent_id": aid, "endpoint": "sponsors", "status": r_spn["status"], "body": r_spn.get("body")})
+            a["_sponsors"] = []
         else:
             spn_vals = r_spn["body"].get("value") or []
+            a["_sponsors"] = [
+                s.get("userPrincipalName") or s.get("displayName") or s.get("id") or ""
+                for s in spn_vals
+            ]
             if not spn_vals:
                 missing_sponsor.append(a)
             if cosponsor_group_id and not any(s.get("id") == cosponsor_group_id for s in spn_vals):
@@ -96,6 +109,45 @@ def audit_agent_assignments(
         "missing_cosponsor_group": missing_cosponsor_group,
         "errors": errors,
     }
+
+
+def export_audit_csv(
+    agents: list[dict],
+    csv_path: str,
+    missing_owner: list[dict],
+    missing_sponsor: list[dict],
+) -> int:
+    """Write a full inventory CSV of all agents (owned and ownerless) with current owners/sponsors."""
+    mo_ids = {a.get("id") for a in missing_owner}
+    ms_ids = {a.get("id") for a in missing_sponsor}
+    fields = [
+        "id",
+        "displayName",
+        "accountEnabled",
+        "createdDateTime",
+        "origin",
+        "owners",
+        "sponsors",
+        "needs_owner",
+        "needs_sponsor",
+    ]
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields)
+        writer.writeheader()
+        for a in agents:
+            aid = a.get("id") or ""
+            writer.writerow({
+                "id": aid,
+                "displayName": a.get("displayName") or "",
+                "accountEnabled": a.get("accountEnabled"),
+                "createdDateTime": a.get("createdDateTime") or "",
+                "origin": a.get("_origin") or "",
+                "owners": "; ".join(a.get("_owners") or []),
+                "sponsors": "; ".join(a.get("_sponsors") or []),
+                "needs_owner": aid in mo_ids,
+                "needs_sponsor": aid in ms_ids,
+            })
+    return len(agents)
 
 
 def apply_assignments(
@@ -187,9 +239,10 @@ def main() -> None:
     parser.add_argument("--apply", action="store_true", help="Write changes (default is dry-run)")
     parser.add_argument("--owners-only", action="store_true", help="Only backfill missing /owners")
     parser.add_argument("--sponsors-only", action="store_true", help="Only backfill missing /sponsors")
+    parser.add_argument("--csv", help="Write full agent inventory (owned and ownerless) to a CSV file")
     args = parser.parse_args()
-    if not args.target_user_id and not args.cosponsor_group_id:
-        parser.error("Provide --target-user-id, --cosponsor-group-id, or both.")
+    if args.apply and not args.target_user_id and not args.cosponsor_group_id:
+        parser.error("--apply requires --target-user-id, --cosponsor-group-id, or both.")
 
     token = get_graph_token()
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"}
@@ -218,11 +271,18 @@ def main() -> None:
         f"Missing sponsor: {len(missing_sponsor)} | Audit errors: {len(audit_errors)}"
     )
 
-    if args.target_user_id and not args.sponsors_only:
+    if args.csv:
+        rows = export_audit_csv(agents, args.csv, missing_owner, missing_sponsor)
+        print(f"Wrote {rows} agent(s) to {args.csv}")
+
+    show_owner_gaps = not args.sponsors_only and (bool(args.target_user_id) or not args.cosponsor_group_id)
+    show_sponsor_gaps = not args.owners_only and (bool(args.target_user_id) or not args.cosponsor_group_id)
+
+    if show_owner_gaps:
         for a in missing_owner:
             print(f"[MISSING OWNER]   {a['displayName']} | origin={a['_origin']} | id={a['id']}")
 
-    if args.target_user_id and not args.owners_only:
+    if show_sponsor_gaps:
         for a in missing_sponsor:
             print(f"[MISSING SPONSOR] {a['displayName']} | origin={a['_origin']} | id={a['id']}")
 
