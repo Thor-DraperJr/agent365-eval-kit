@@ -9,6 +9,8 @@ import bulk_assign_owners
 import deploy_baseline_policies
 import eval_a365
 import graph_auth
+import otel_probe
+import pov_controls
 
 
 class _FakeResponse:
@@ -225,6 +227,86 @@ class DeployBaselinePoliciesTests(unittest.TestCase):
             deploy_baseline_policies.deploy_gsa_mcp_templates({}, apply=True)
         self.assertEqual(get_all_mock.call_count, 3)
         req_mock.assert_not_called()
+
+
+class OtelProbeTests(unittest.TestCase):
+    def test_interpret_trace_response_flags_rejected_sinks_even_when_rejected_spans_zero(self):
+        body = {
+            "partialSuccess": {"rejectedSpans": 0},
+            "results": [
+                {
+                    "sinks": {
+                        "flashpoint": {"status": "rejected", "reason": "tenant_not_licensed"},
+                        "sentinel": {"status": "not_routed", "reason": "disabled"},
+                    }
+                }
+            ],
+        }
+        verdict, notes = otel_probe.interpret_trace_response(200, body)
+        self.assertTrue(verdict.startswith("FAIL"))
+        self.assertIn("tenant_not_licensed", verdict)
+        self.assertIn("flashpoint=rejected (tenant_not_licensed)", notes)
+
+    def test_run_otel_probe_uses_shared_graph_request(self):
+        responses = [
+            {"status": 200, "body": {"enabled": True}},
+            {
+                "status": 200,
+                "body": {
+                    "partialSuccess": {"rejectedSpans": 0},
+                    "results": [{"sinks": {"flashpoint": {"status": "sent"}}}],
+                },
+            },
+        ]
+        with mock.patch.object(otel_probe, "graph_request", side_effect=responses) as gr_mock:
+            report = otel_probe.run_otel_probe("tenant-1", "agent-1", {"Authorization": "Bearer x"})
+        self.assertEqual(gr_mock.call_count, 2)
+        self.assertTrue(report["eligibility"]["verdict"].startswith("PASS"))
+        self.assertTrue(report["otlp_trace_probe"]["verdict"].startswith("PASS"))
+        self.assertEqual(report["otlp_trace_probe"]["sinks"], ["flashpoint=sent"])
+
+
+class PovControlsTests(unittest.TestCase):
+    def test_run_sponsor_gate_passes_on_400_and_cleans_up_on_gap(self):
+        with mock.patch.object(
+            pov_controls,
+            "graph_request",
+            return_value={"status": 400, "body": {"error": {"message": "No sponsor specified"}}},
+        ):
+            res_pass = pov_controls.run_sponsor_gate("bp-1", {}, cleanup_delay_s=0)
+        self.assertTrue(res_pass["passed"])
+
+        calls = [
+            {"status": 201, "body": {"id": "sp-leak"}},
+            {"status": 204, "body": {}},
+        ]
+        with mock.patch.object(pov_controls, "graph_request", side_effect=calls) as gr_mock:
+            res_gap = pov_controls.run_sponsor_gate("bp-1", {}, cleanup_delay_s=0)
+        self.assertFalse(res_gap["passed"])
+        self.assertEqual(res_gap["verdict"], "GAP")
+        self.assertEqual(res_gap["cleanup_status"], 204)
+        self.assertEqual(gr_mock.call_args_list[1].args[:2], ("DELETE", f"{pov_controls.BETA}/servicePrincipals/sp-leak"))
+
+    def test_run_kill_switch_always_deletes_sandbox_even_when_disable_fails(self):
+        calls = [
+            {"status": 201, "body": {"id": "sp-sandbox"}},
+            {"status": 403, "body": "<html>Forbidden</html>"},
+            {"status": 204, "body": {}},
+        ]
+        with mock.patch.object(pov_controls, "graph_request", side_effect=calls) as gr_mock:
+            with self.assertRaises(RuntimeError):
+                pov_controls.run_kill_switch("bp-1", "user-1", {}, poll_delay_s=0)
+        self.assertEqual(gr_mock.call_args_list[-1].args[:2], ("DELETE", f"{pov_controls.BETA}/servicePrincipals/sp-sandbox"))
+
+    def test_run_otel_proof_handles_non_json_error_body(self):
+        with mock.patch.object(
+            pov_controls,
+            "graph_request",
+            return_value={"status": 502, "body": "<html>Bad Gateway</html>"},
+        ):
+            res = pov_controls.run_otel_proof("tenant-1", "client-1", {})
+        self.assertEqual(res["http_status"], 502)
+        self.assertTrue(res["verdict"].startswith("FAIL"))
 
 
 if __name__ == "__main__":
