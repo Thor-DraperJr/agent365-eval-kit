@@ -291,6 +291,34 @@ class EvalA365Tests(unittest.TestCase):
         self.assertEqual(rows["UC-09"][2], "NO PERMISSION")
         self.assertIn("HTTP 403", rows["UC-09"][3])
 
+    def test_scorecard_rows_ordered_by_four_agent365_pillars_and_surfaces_agentsinfo_hygiene(self):
+        report = {
+            "UC-04_defenderHunting": {"status": 200, "body": {"results": [{"AlertCount": 2}]}},
+            "UC-04_incidents": {"status": 200, "body": {"value": [{"id": "i1"}]}},
+            "UC-04_agentsInfoPlatforms": {"status": 200, "body": {"results": [{"Platform": "CopilotStudio", "Agents": 3}]}},
+            "UC-04_agentsInfoRisks": {"status": 200, "body": {"results": []}},
+            "UC-04_agentsInfoNoInstructions": {
+                "status": 200,
+                "body": {"results": [{"Name": "Unbounded Bot", "Platform": "CopilotStudio", "PublishedStatus": "Published"}]},
+            },
+            "UC-04_agentsInfoEndpoints": {
+                "status": 200,
+                "body": {"results": [{"Name": "Legacy Hook", "Platform": "Custom", "Endpoints": "http://api.example.internal/hook"}]},
+            },
+        }
+        rows = eval_a365.build_scorecard_rows(report)
+        self.assertEqual(len(rows), 20)
+        self.assertEqual([r[0] for r in rows], list(eval_a365.UC_ORDER))
+        pillars_seen = [report_html.UC_PILLARS[r[0]] for r in rows]
+        self.assertEqual(
+            [pillars_seen[0], pillars_seen[4], pillars_seen[10], pillars_seen[18]],
+            ["Management", "Governance", "Security", "Business Value"],
+        )
+        uc04 = next(r for r in rows if r[0] == "UC-04")
+        self.assertEqual(uc04[2], "PASS")
+        self.assertIn("1 Entra-backed published w/o instructions", uc04[3])
+        self.assertIn("1 non-HTTPS endpoints", uc04[3])
+
 
 class ReportHtmlTests(unittest.TestCase):
     def test_render_html_reflects_enforced_agent_ca_and_escapes_tenant_metadata(self):
@@ -298,6 +326,14 @@ class ReportHtmlTests(unittest.TestCase):
             "UC-01_agentIdentities": {"status": 200, "body": {"value": []}},
             "UC-01_agentBlueprints": {"status": 200, "body": {"value": []}},
             "UC-04_agentsInfoRisks": {"status": 200, "body": {"results": [{"RiskTitle": "Dormant agent", "Count": None}]}},
+            "UC-04_agentsInfoNoInstructions": {
+                "status": 200,
+                "body": {"results": [{"Name": "Unbounded Bot", "Platform": "CopilotStudio", "EntraAgentID": "ag-1", "PublishedStatus": "Published"}]},
+            },
+            "UC-04_agentsInfoEndpoints": {
+                "status": 200,
+                "body": {"results": [{"Name": "Legacy Hook", "Platform": "Custom", "Endpoints": "http://api.example.internal/hook"}]},
+            },
             "agentRiskAudit": {"total": 1, "missing_owner_count": 0, "missing_sponsor_count": 0, "group_cosponsor_count": 1},
             "agentCaCoverage": {
                 "total_ca_policies": 2,
@@ -314,6 +350,9 @@ class ReportHtmlTests(unittest.TestCase):
         self.assertIn("2 ENFORCED", html_out)
         self.assertNotIn("<script>x</script>", html_out)
         self.assertIn("&lt;script&gt;x&lt;/script&gt;", html_out)
+        self.assertIn("Published Agents Missing Instructions", html_out)
+        self.assertIn("INSECURE HTTP", html_out)
+        self.assertIn("tr class='pillar-row'", html_out)
 
 
 class DeployBaselinePoliciesTests(unittest.TestCase):
@@ -492,6 +531,8 @@ class WorkbookTemplateTests(unittest.TestCase):
         combined_kql = "\n".join(i["content"]["query"] for i in kql_items)
         for table in ("AgentsInfo", "CloudAppEvents", "BehaviorInfo", "AlertInfo"):
             self.assertIn(table, combined_kql)
+        self.assertIn("isempty(Instructions)", combined_kql)
+        self.assertIn("isnotempty(Endpoints)", combined_kql)
         self.assertNotIn("onmicrosoft.com", raw.lower())
         self.assertNotIn("subscriptions/", raw.lower())
 

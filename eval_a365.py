@@ -19,7 +19,7 @@ import json
 import os
 from pathlib import Path
 from graph_auth import AGENT_OWNER_NOTIFICATION_TASK_IDS, AGENT_SPONSOR_TASK_IDS, classify_origin, get_graph_token, graph_batch, graph_get_all, graph_request, load_dotenv
-from report_html import render_html
+from report_html import PILLAR_ORDER, UC_PILLARS, render_html
 from otel_probe import (
     OBSERVABILITY_BASE,
     OBSERVABILITY_SCOPE,
@@ -27,6 +27,39 @@ from otel_probe import (
     interpret_eligibility,
     interpret_trace_response,
 )
+
+# Canonical pillar-aligned display order (Microsoft Agent 365 four documented pillars)
+UC_ORDER: tuple[str, ...] = (
+    # Management
+    "UC-01", "UC-07", "UC-08", "UC-18",
+    # Governance
+    "UC-02", "UC-09", "UC-06", "UC-14", "UC-12", "UC-20",
+    # Security
+    "UC-03", "UC-10", "UC-17", "UC-04", "UC-13", "UC-15", "UC-05", "UC-16",
+    # Business Value
+    "UC-11", "UC-19",
+)
+
+
+def summarize_agents_endpoints(rows: list[dict]) -> dict:
+    """Inspect Defender AgentsInfo Endpoints values for non-HTTPS transport URLs."""
+    insecure: list[dict] = []
+    for row in rows:
+        raw = row.get("Endpoints")
+        text = json.dumps(raw) if isinstance(raw, (list, dict)) else str(raw or "")
+        if "http://" in text.lower():
+            insecure.append(
+                {
+                    "name": row.get("Name") or row.get("AgentId") or "Unknown",
+                    "platform": row.get("Platform") or "Unknown",
+                    "endpoints": raw,
+                }
+            )
+    return {
+        "agents_with_endpoints": len(rows),
+        "insecure_http_count": len(insecure),
+        "insecure_http_agents": insecure,
+    }
 
 HIGH_RISK_ROLE_KEYWORDS = (
     "Mail.ReadWrite",
@@ -289,7 +322,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         v3, m3 = perm_or_fail(st("UC-03_conditionalAccess"), "Policy.Read.All")
         rows.append(("UC-03", "Agent Conditional Access", v3, m3))
 
-    # UC-04: Defender Advanced Hunting + Alerts v2 + Incidents
+    # UC-04: Defender Advanced Hunting + Alerts v2 + Incidents + AgentsInfo Hygiene
     if st("UC-04_defenderHunting") == 200:
         h_body = report["UC-04_defenderHunting"].get("body") or {}
         h_rows = h_body.get("results", []) if isinstance(h_body, dict) else []
@@ -299,7 +332,19 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         ai_tot = sum(int(r.get("Agents", 0)) for r in ai_plat)
         ai_risks = (report.get("UC-04_agentsInfoRisks", {}).get("body") or {}).get("results", []) if st("UC-04_agentsInfoRisks") == 200 else []
         med_risks = sum(int(r.get("Count", 0)) for r in ai_risks if (r.get("Severity") or "").lower() in ("medium", "high"))
+        no_instr = (report.get("UC-04_agentsInfoNoInstructions", {}).get("body") or {}).get("results", []) if st("UC-04_agentsInfoNoInstructions") == 200 else []
+        ep_rows = (report.get("UC-04_agentsInfoEndpoints", {}).get("body") or {}).get("results", []) if st("UC-04_agentsInfoEndpoints") == 200 else []
+        ep_summary = summarize_agents_endpoints(ep_rows)
+        hygiene_parts = []
+        if no_instr:
+            hygiene_parts.append(f"{len(no_instr)} Entra-backed published w/o instructions")
+        if ep_summary["insecure_http_count"] > 0:
+            hygiene_parts.append(f"{ep_summary['insecure_http_count']} non-HTTPS endpoints")
+        elif ep_summary["agents_with_endpoints"] > 0:
+            hygiene_parts.append(f"{ep_summary['agents_with_endpoints']} endpoint-backed agents (0 non-HTTPS)")
         extra = f", {ai_tot} AgentsInfo ({med_risks} Med/High risk indicators)" if ai_tot else ""
+        if hygiene_parts:
+            extra += "; " + ", ".join(hygiene_parts)
         rows.append(("UC-04", "Defender KQL, alerts & incidents", "PASS", f"{h_total} alerts (30d), {i_cnt} incidents{extra}"))
     else:
         v4, m4 = perm_or_fail(st("UC-04_defenderHunting"), "ThreatHunting.Read.All")
@@ -525,6 +570,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         v20, m20 = perm_or_fail(st("UC-20_ediscoveryCases"), "Compliance Administrator role or eDiscovery.Read.All")
         rows.append(("UC-20", "Purview Audit & eDiscovery", v20, m20))
 
+    order_idx = {uc: idx for idx, uc in enumerate(UC_ORDER)}
+    rows.sort(key=lambda r: order_idx.get(r[0], len(UC_ORDER)))
     return rows
 
 
@@ -592,13 +639,22 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         lines.append("")
 
     lines.extend([
-        "## Full 20-Use-Case PoV Scorecard (UC-01 to UC-20)",
+        "## Full 20-Use-Case PoV Scorecard (Grouped by Microsoft Agent 365 Pillar)",
         "",
-        "| Use Case | Control | Status | Live Finding | Why It Matters |",
-        "| --- | --- | --- | --- | --- |",
     ])
-    for uc, control, verdict, finding in rows:
-        lines.append(f"| `{uc}` | {control} | **{verdict}** | {finding} | {UC_WHY.get(uc, '')} |")
+    for pillar in PILLAR_ORDER:
+        p_rows = [r for r in rows if UC_PILLARS.get(r[0]) == pillar]
+        if not p_rows:
+            continue
+        lines.extend([
+            f"### {pillar}",
+            "",
+            "| Use Case | Control | Status | Live Finding | Why It Matters |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for uc, control, verdict, finding in p_rows:
+            lines.append(f"| `{uc}` | {control} | **{verdict}** | {finding} | {UC_WHY.get(uc, '')} |")
+        lines.append("")
     lines.extend([
         "",
         "## Recommended Non-Disruptive PoV Templates & Microsoft Learn Citations",
@@ -648,6 +704,8 @@ def main() -> None:
         "UC-04_defenderHunting": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AlertInfo | where Timestamp > ago(30d) | summarize AlertCount=count() by Title, ServiceSource, Severity, Category | top 8 by AlertCount desc"}),
         "UC-04_agentsInfoPlatforms": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | summarize Agents=count(), WithEntraId=countif(isnotempty(EntraAgentID)), WithMcp=countif(isnotnull(McpServers) and tostring(McpServers) != '[]') by Platform | top 8 by Agents desc"}),
         "UC-04_agentsInfoRisks": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | mv-expand r = RiskIndicators | extend rj = parse_json(tostring(r)) | where isnotempty(tostring(rj['title'])) | summarize Count=count() by RiskTitle=tostring(rj['title']), Severity=tostring(rj['severity']), IsBlastRadius=tostring(rj['isBlastRadius']), IsExposure=tostring(rj['isExposure']) | top 10 by Count desc"}),
+        "UC-04_agentsInfoNoInstructions": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | where PublishedStatus == 'Published' and isnotempty(EntraAgentID) and isempty(Instructions) | project Name, Platform, AgentId, EntraAgentID, PublishedStatus | top 25 by Name asc"}),
+        "UC-04_agentsInfoEndpoints": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | where isnotempty(Endpoints) and tostring(Endpoints) != '[]' | project Name, Platform, AgentId, Endpoints | top 25 by Name asc"}),
         "UC-04_alertsV2": call("GET", "https://graph.microsoft.com/v1.0/security/alerts_v2?$top=5&$select=id,title,severity,status,serviceSource", h),
         "UC-04_incidents": call("GET", "https://graph.microsoft.com/v1.0/security/incidents?$top=5&$select=id,displayName,severity,status", h),
         "UC-05_sensitivityLabels": call_all("https://graph.microsoft.com/v1.0/security/dataSecurityAndGovernance/sensitivityLabels?$select=id,name,isEnabled", h),
@@ -761,12 +819,19 @@ def main() -> None:
     manual = sum(1 for r in rows if r[2] in ("PORTAL UI", "GATEWAY"))
     failed = sum(1 for r in rows if r[2] == "FAIL")
 
-    print(f"\nMicrosoft Agent 365 PoV Scorecard (UC-01..UC-20) | Tenant: {tenant_id} | {run_at}")
+    print(f"\nMicrosoft Agent 365 PoV Scorecard (4 Pillars, 20 Domains) | Tenant: {tenant_id} | {run_at}")
     print(f"Summary: {passed} PASS | {ready} READY | {gaps} GAP | {noperm} NO PERMISSION | {manual} PORTAL/GATEWAY | {failed} FAIL (20/20 covered)")
     print("-" * 116)
     print(f"{'UC':<7} {'CONTROL':<33} {'STATUS':<11} {'LIVE FINDING'}")
     print("-" * 116)
+    current_pillar = None
     for uc, control, verdict, finding in rows:
+        pillar = UC_PILLARS.get(uc, "Other")
+        if pillar != current_pillar:
+            if current_pillar is not None:
+                print("-" * 116)
+            print(f"[{pillar.upper()}]")
+            current_pillar = pillar
         print(f"{uc:<7} {control:<33} {verdict:<11} {finding}")
     print("-" * 116)
     print(f"JSON evidence : {out_path}")

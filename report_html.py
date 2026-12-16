@@ -5,6 +5,43 @@ from __future__ import annotations
 import html
 import json
 
+PILLAR_ORDER: tuple[str, ...] = (
+    "Management",
+    "Governance",
+    "Security",
+    "Business Value",
+)
+
+PILLAR_SUBTITLES: dict[str, str] = {
+    "Management": "Agent registry, discovery, onboarding, shadow AI, and connected platforms",
+    "Governance": "Ownership, sponsors, lifecycle continuity, JIT access, MCP tool governance, and Purview audit",
+    "Security": "Entra Conditional Access, secretless auth, GSA posture, Defender hunting/hygiene, and Purview DLP",
+    "Business Value": "OpenTelemetry observability, adoption telemetry, and AI spend analytics",
+}
+
+UC_PILLARS: dict[str, str] = {
+    "UC-01": "Management",
+    "UC-07": "Management",
+    "UC-08": "Management",
+    "UC-18": "Management",
+    "UC-02": "Governance",
+    "UC-09": "Governance",
+    "UC-06": "Governance",
+    "UC-14": "Governance",
+    "UC-12": "Governance",
+    "UC-20": "Governance",
+    "UC-03": "Security",
+    "UC-10": "Security",
+    "UC-17": "Security",
+    "UC-04": "Security",
+    "UC-13": "Security",
+    "UC-15": "Security",
+    "UC-05": "Security",
+    "UC-16": "Security",
+    "UC-11": "Business Value",
+    "UC-19": "Business Value",
+}
+
 UC_DOCS: dict[str, tuple[str, str]] = {
     "UC-01": ("Agent Registry overview", "https://learn.microsoft.com/en-us/microsoft-agent-365/admin/agent-registry-overview"),
     "UC-02": ("Agent ID lifecycle policies", "https://learn.microsoft.com/en-us/entra/id-governance/agent-lifecycle-policies"),
@@ -260,13 +297,15 @@ def render_html(
       </table>
     </section>"""
 
-    # Defender AgentsInfo + LocalAgents + Top Alerts
+    # Defender AgentsInfo + LocalAgents + Hygiene + Top Alerts
     def_html = ""
     ai_plat = _body(report, "UC-04_agentsInfoPlatforms").get("results", [])
     ai_risks = _body(report, "UC-04_agentsInfoRisks").get("results", [])
     top_alerts = _body(report, "UC-04_defenderHunting").get("results", [])
     la_list = _body(report, "UC-08_localAgents").get("results", [])
-    if ai_plat or ai_risks or top_alerts or la_list:
+    no_instr = _body(report, "UC-04_agentsInfoNoInstructions").get("results", [])
+    ep_list = _body(report, "UC-04_agentsInfoEndpoints").get("results", [])
+    if ai_plat or ai_risks or top_alerts or la_list or no_instr or ep_list:
         plat_rows = "".join(
             f"<tr><td>{_esc(r.get('Platform') or 'Unknown')}</td><td class='num-col'>{_esc(r.get('Agents', 0))}</td><td class='num-col'>{_esc(r.get('WithEntraId', 0))}</td><td class='num-col'>{_esc(r.get('WithMcp', 0))}</td></tr>"
             for r in ai_plat[:6]
@@ -287,6 +326,28 @@ def render_html(
             f'<div class="sub-sec"><h3>Local Shadow AI Agents (AgentsInfo: LocalAgents)</h3>'
             f'<table><thead><tr><th>Name</th><th>Version</th><th>Status</th><th>Model</th><th class="num-col">MCP Servers</th></tr></thead><tbody>{la_trs}</tbody></table></div>'
         ) if la_list else ""
+        no_instr_trs = "".join(
+            f"<tr><td class='fw'>{_esc(r.get('Name'))}</td><td class='muted'>{_esc(r.get('Platform') or 'Unknown')}</td><td class='mono'>{_esc(r.get('EntraAgentID') or 'None')}</td><td class='muted'>{_esc(r.get('PublishedStatus') or 'Published')}</td></tr>"
+            for r in no_instr[:10]
+        )
+        no_instr_block = (
+            f'<div class="sub-sec"><h3>Published Agents Missing Instructions (AgentsInfo)</h3>'
+            f'<table><thead><tr><th>Name</th><th>Platform</th><th>Entra Agent ID</th><th>Status</th></tr></thead><tbody>{no_instr_trs}</tbody></table></div>'
+        ) if no_instr else ""
+        ep_trs = []
+        for r in ep_list[:10]:
+            raw_ep = r.get("Endpoints")
+            ep_txt = json.dumps(raw_ep) if isinstance(raw_ep, (list, dict)) else str(raw_ep or "")
+            is_http = "http://" in ep_txt.lower()
+            badge = "<span class='st st-gap'><span class='dot'></span>INSECURE HTTP</span>" if is_http else "<span class='st st-pass'><span class='dot'></span>HTTPS</span>"
+            preview = ep_txt if len(ep_txt) <= 90 else ep_txt[:87] + "..."
+            ep_trs.append(
+                f"<tr><td class='fw'>{_esc(r.get('Name'))}</td><td class='muted'>{_esc(r.get('Platform') or 'Unknown')}</td><td>{badge}</td><td class='mono'>{_esc(preview)}</td></tr>"
+            )
+        ep_block = (
+            f'<div class="sub-sec"><h3>Agent Runtime Endpoints &amp; Transport Hygiene (AgentsInfo)</h3>'
+            f'<table><thead><tr><th>Name</th><th>Platform</th><th style="width:140px;">Transport</th><th>Endpoints</th></tr></thead><tbody>{"".join(ep_trs)}</tbody></table></div>'
+        ) if ep_list else ""
         def_html = f"""
         <section class="sec">
           <div class="sec-head"><h2>Defender Threat &amp; Exposure Telemetry</h2><span class="sec-meta">Live Advanced Hunting KQL (AgentsInfo &amp; AlertInfo)</span></div>
@@ -301,26 +362,43 @@ def render_html(
             </div>
           </div>
           {la_block}
+          {no_instr_block}
+          {ep_block}
           <div class="sub-sec">
             <h3>Top Defender Alerts (30 Days)</h3>
             <table><thead><tr><th>Alert Title</th><th style="width:100px;">Severity</th><th style="width:160px;">Category</th><th class="num-col" style="width:80px;">Count</th></tr></thead><tbody>{alert_rows or '<tr><td colspan="4" class="muted">No alerts in 30d</td></tr>'}</tbody></table>
           </div>
         </section>"""
 
-    # Full scorecard table
+    # Full scorecard table grouped by the 4 documented Microsoft Agent 365 pillars
     table_rows = []
-    for uc, ctrl, verdict, finding in rows:
-        why = uc_why.get(uc, "")
-        doc_label, doc_url = UC_DOCS.get(uc, ("Microsoft Learn", "https://learn.microsoft.com/en-us/microsoft-agent-365/"))
+    grouped_rows: list[tuple[str | None, list[tuple[str, str, str, str]]]] = []
+    for pillar in PILLAR_ORDER:
+        p_rows = [r for r in rows if UC_PILLARS.get(r[0]) == pillar]
+        if p_rows:
+            grouped_rows.append((pillar, p_rows))
+    other_rows = [r for r in rows if r[0] not in UC_PILLARS]
+    if other_rows:
+        grouped_rows.append(("Other", other_rows))
+
+    for pillar, p_rows in grouped_rows:
+        sub = PILLAR_SUBTITLES.get(pillar or "", "")
+        sub_html = f" <span class='pillar-sub'>&middot; {_esc(sub)}</span>" if sub else ""
         table_rows.append(
-            f"<tr>"
-            f"<td class='mono'>{_esc(uc)}</td>"
-            f"<td class='fw'>{_esc(ctrl)}</td>"
-            f"<td>{_status_tag(verdict)}</td>"
-            f"<td>{_esc(finding)}</td>"
-            f"<td class='muted'>{_esc(why)} <a href='{_esc(doc_url)}' target='_blank' rel='noopener noreferrer'>{_esc(doc_label)}</a></td>"
-            f"</tr>"
+            f"<tr class='pillar-row'><td colspan='5'>{_esc(pillar)}{sub_html}</td></tr>"
         )
+        for uc, ctrl, verdict, finding in p_rows:
+            why = uc_why.get(uc, "")
+            doc_label, doc_url = UC_DOCS.get(uc, ("Microsoft Learn", "https://learn.microsoft.com/en-us/microsoft-agent-365/"))
+            table_rows.append(
+                f"<tr>"
+                f"<td class='mono'>{_esc(uc)}</td>"
+                f"<td class='fw'>{_esc(ctrl)}</td>"
+                f"<td>{_status_tag(verdict)}</td>"
+                f"<td>{_esc(finding)}</td>"
+                f"<td class='muted'>{_esc(why)} <a href='{_esc(doc_url)}' target='_blank' rel='noopener noreferrer'>{_esc(doc_label)}</a></td>"
+                f"</tr>"
+            )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -402,6 +480,12 @@ def render_html(
     color:var(--muted); border-bottom:1px solid var(--line); padding-bottom:8px;
   }}
   tbody tr:last-child td {{ border-bottom:none; }}
+  tr.pillar-row td {{
+    background:#faf9f8; color:var(--navy); font-weight:700; font-size:0.78rem;
+    text-transform:uppercase; letter-spacing:0.06em; padding:10px 10px;
+    border-top:1px solid var(--line); border-bottom:1px solid var(--line);
+  }}
+  .pillar-sub {{ font-weight:400; text-transform:none; letter-spacing:0; color:var(--muted); }}
   .num-col {{ text-align:right; font-weight:600; padding-right:4px; }}
   .fw {{ font-weight:600; color:var(--ink); }}
   .muted {{ color:var(--muted); }}
@@ -481,7 +565,7 @@ def render_html(
     {def_html}
 
     <section class="sec">
-      <div class="sec-head"><h2>Control Domain Scorecard</h2><span class="sec-meta">UC-01 through UC-20</span></div>
+      <div class="sec-head"><h2>Control Domain Scorecard</h2><span class="sec-meta">20 domains grouped by Microsoft Agent 365 pillar</span></div>
       <table>
         <thead><tr><th style="width:70px;">Domain</th><th style="width:200px;">Control</th><th style="width:125px;">Status</th><th style="width:290px;">Live Evidence</th><th>Governance Value &amp; Reference</th></tr></thead>
         <tbody>{''.join(table_rows)}</tbody>

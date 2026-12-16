@@ -1,10 +1,35 @@
 # Microsoft Agent 365 Evaluation Kit
 
-A self-contained, read-only-by-default evaluation kit that measures your Microsoft Agent 365 governance and security posture across 20 control domains (Entra Agent ID, Conditional Access, Lifecycle Workflows, Access Packages, Defender Advanced Hunting, Global Secure Access, Intune, Purview, and OpenTelemetry) and generates an executive HTML report (`a365-eval-report.html`).
+Evaluate your tenant's **Microsoft Agent 365** posture in under 5 minutes without changing a single production policy. This kit queries live Microsoft Graph, Defender XDR Advanced Hunting, Entra ID, Global Secure Access, Intune, Purview, and OpenTelemetry APIs across 20 control domains and generates a print-ready executive HTML report (`a365-eval-report.html`).
 
-- **Read-only by default**: Zero changes to your tenant. Requests only read-only Microsoft Graph roles plus the Agent 365 OpenTelemetry probe scope.
+> **Why teams start here:** Instead of clicking through six admin portals and taking screenshots, you get verifiable tenant evidence, clear gap findings, optional non-disruptive starter policies (`Report-Only` / `Draft` / `Disabled`), and a Before-vs-After HTML delta report.
+
+- **Read-only by default**: Zero changes to your tenant. Requests only read-only Graph roles plus the Agent 365 OpenTelemetry probe scope.
 - **Zero client secrets**: Authenticates with a locally generated RS256 X.509 certificate (`client_assertion`).
 - **No Global Administrator required**: A **Cloud Application Administrator** creates the app and a **Privileged Role Administrator** (15-minute PIM) approves one-time admin consent.
+
+---
+
+## What It Evaluates (4 Agent 365 Pillars, 20 Domains)
+
+Scorecard output, Markdown briefs, and the HTML report are organized by Microsoft's four documented [Agent 365 pillars](https://learn.microsoft.com/en-us/microsoft-agent-365/overview):
+
+| Pillar | What It Checks | Domains |
+|---|---|---|
+| **Management** | Agent registry sprawl, high-risk Graph roles, custom/3P blueprints, shadow AI (`LocalAgents` + TVM), and external AI platforms | `UC-01`, `UC-07`, `UC-08`, `UC-18` |
+| **Governance** | Mandatory human sponsors, ownerless/sponsorless audits, leaver/mover Lifecycle Workflows, JIT Access Packages, GSA MCP Firewall, and Purview Audit / eDiscovery | `UC-02`, `UC-09`, `UC-06`, `UC-14`, `UC-12`, `UC-20` |
+| **Security** | Agent Conditional Access, secretless cert auth, GSA & Intune posture, Defender KQL (`AgentsInfo` risks, published agents missing `Instructions`, non-HTTPS `Endpoints`), Attack Paths, real-time `pre_mcp_call`, Purview sensitivity labels, and Prompt DLP (`esp`) | `UC-03`, `UC-10`, `UC-17`, `UC-04`, `UC-13`, `UC-15`, `UC-05`, `UC-16` |
+| **Business Value** | OpenTelemetry eligibility and live sink routing (`flashpoint`, `sentinel`, `esp`), plus AI spend and usage analytics | `UC-11`, `UC-19` |
+
+---
+
+## Prerequisites & Licensing Notes
+
+You can run Phase 1 on any commercial Microsoft 365 tenant; missing licenses or unconsented roles report cleanly as `NO PERMISSION` or `GAP` without aborting the run.
+
+- **Core Agent 365 & OTel (`UC-11`)**: Microsoft 365 E5 prerequisite plus at least one user assigned a qualifying **Microsoft Agent 365** (or Microsoft 365 E7) license so observability eligibility returns `enabled: true`.
+- **Lifecycle Workflows & JIT Access Packages (`UC-06`, `UC-14`)**: Requires **Microsoft Entra ID Governance** licensing.
+- **Purview eDiscovery (`UC-20`, optional)**: Assign **Compliance Administrator** to the app's Service Principal; all other 19 domains run without it.
 
 ---
 
@@ -77,6 +102,19 @@ python3 deploy_baseline_policies.py --delete
 
 ---
 
+## Day-1 Governance & Observability Workbook
+
+Default Microsoft 365 Admin Center and Defender overview cards only summarize aggregate counts. Deploying the included sanitized Azure Monitor / Microsoft Sentinel Workbook (`workbooks/agent365-governance-workbook.json`) gives security analysts immediate Day-1 visibility across Entra ID, Global Secure Access, and all four official Agent 365 Defender hunting tables:
+
+- **Governance Posture Summary & Inventory (`AgentsInfo`)**: total agents, platform sprawl, Entra Agent ID binding coverage, ownerless agents (`array_length(Owners) == 0`), and MCP server bindings.
+- **Agent Configuration Hygiene (`AgentsInfo`)**: published agents missing `Instructions` (prompt-injection boundary exposure) and runtime `Endpoints` transport review (flags `http://` endpoints).
+- **Per-Agent Runs, Tool Calls, and Inference (`CloudAppEvents`)**: timechart and per-agent breakdown of `InvokeAgent`, `InferenceCall`, `ExecuteToolBySDK`, `ExecuteToolByGateway`, and `ExecuteToolByMCPServer` spans (requires the Defender for Cloud Apps Microsoft 365 app connector).
+- **Real-Time Protection & Threat Alerts (`BehaviorInfo`, `AlertInfo`)**: audited/blocked MCP tool calls and near-real-time AI agent threat alerts.
+
+**One-click import:** Open Microsoft Sentinel -> **Workbooks -> + Add workbook -> Advanced Editor (`</>`) -> Gallery Template**, paste `workbooks/agent365-governance-workbook.json`, click **Apply**, and save.
+
+---
+
 ## Permissions & Security Model
 
 | Mode | Permissions | Notes |
@@ -92,7 +130,7 @@ python3 deploy_baseline_policies.py --delete
 | Script | Purpose |
 |---|---|
 | `bootstrap_app.py` | Creates the single-tenant cert-backed Entra app, attaches permissions from `permissions.json`, prints the consent URL, and writes `.env`. |
-| `eval_a365.py` | Runs the 20-domain read-only evaluation (Graph, Defender KQL, Intune, GSA, OTel) and writes `.html`, `.md`, and `.json` reports. |
+| `eval_a365.py` | Runs the 20-domain read-only evaluation (Graph, Defender KQL, Intune, GSA, OTel) and writes `.html`, `.md`, and `.json` reports grouped by pillar. |
 | `report_html.py` | Renders the self-contained executive HTML report (supports `--compare before.json` deltas and print-to-PDF). |
 | `deploy_baseline_policies.py` | Deploys (`--apply`) or removes (`--delete`) the non-disruptive `AI-*` starter policies. |
 | `bulk_assign_owners.py` | Audits and optionally backfills ownerless/sponsorless agents and M365 group cosponsors (dry-run by default). |
@@ -116,14 +154,3 @@ python3 deploy_baseline_policies.py --delete
 
 Full `UC-01` through `UC-20` engineering walkthrough and live proof examples:
 https://thordraperjr.com/tech/proving-agent-365-use-cases-programmatically/
-
-## Day-1 Governance & Observability Workbook (`workbooks/agent365-governance-workbook.json`)
-
-Default Microsoft 365 Admin Center and Defender overview cards only summarize aggregate counts. Deploying the included sanitized Azure Monitor / Microsoft Sentinel Workbook (`workbooks/agent365-governance-workbook.json`) gives security analysts immediate Day-1 operational visibility across all four official Agent 365 hunting tables:
-
-- **Governance Posture Summary (`AgentsInfo`)**: total agents, platform sprawl, Entra Agent ID binding coverage, ownerless agents (`array_length(Owners) == 0`), and MCP server bindings.
-- **Cross-Platform Inventory (`AgentsInfo`)**: Copilot Studio, custom code-first agents, Agent Tooling Gateway MCP servers, and endpoint-discovered `LocalAgents` in one filterable table.
-- **Per-Agent Runs, Tool Calls, and Inference (`CloudAppEvents`)**: timechart and per-agent breakdown of `InvokeAgent`, `InferenceCall`, `ExecuteToolBySDK`, `ExecuteToolByGateway`, and `ExecuteToolByMCPServer` spans (requires the Defender for Cloud Apps Microsoft 365 app connector).
-- **Real-Time Protection & Threat Alerts (`BehaviorInfo`, `AlertInfo`)**: audited/blocked MCP tool calls and near-real-time AI agent threat alerts.
-
-**One-click import:** Open Microsoft Sentinel -> **Workbooks -> + Add workbook -> Advanced Editor (`</>`) -> Gallery Template**, paste `workbooks/agent365-governance-workbook.json`, click **Apply**, and save.

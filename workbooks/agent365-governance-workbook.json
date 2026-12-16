@@ -164,6 +164,32 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
+        "query": "AgentsInfo\n| summarize arg_max(TimeGenerated, *) by AgentId\n| where PublishedStatus == 'Published' and isnotempty(EntraAgentID) and isempty(Instructions)\n| where isempty('{AgentFilter}') or AgentId =~ '{AgentFilter}' or EntraAgentID =~ '{AgentFilter}' or Name has '{AgentFilter}'\n| project Name, Platform, AgentId, EntraAgentID, PublishedStatus, LastSeen = TimeGenerated\n| order by Platform asc, Name asc\n| take 50",
+        "size": 0,
+        "title": "Defender XDR - Published Agents Missing Instructions (AgentsInfo)",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
+      },
+      "name": "published-agents-missing-instructions"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "AgentsInfo\n| summarize arg_max(TimeGenerated, *) by AgentId\n| where isnotempty(Endpoints) and tostring(Endpoints) != '[]'\n| extend HasInsecureHttp = tostring(Endpoints) has 'http://'\n| where isempty('{AgentFilter}') or AgentId =~ '{AgentFilter}' or EntraAgentID =~ '{AgentFilter}' or Name has '{AgentFilter}'\n| project Name, Platform, AgentId, HasInsecureHttp, Endpoints, LastSeen = TimeGenerated\n| order by HasInsecureHttp desc, Platform asc, Name asc\n| take 50",
+        "size": 0,
+        "title": "Defender XDR - Agent Runtime Endpoints & Transport Hygiene (AgentsInfo)",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
+      },
+      "name": "agent-runtime-endpoints-hygiene"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
         "query": "BehaviorInfo\n| where TimeGenerated {TimeRange}\n| where ActionType has_any ('Agent', 'MCP', 'Tool', 'AI') or Categories has 'AI'\n| project TimeGenerated, ActionType, Categories, ServiceSource, DetectionSource\n| order by TimeGenerated desc\n| take 50",
         "size": 0,
         "title": "Defender XDR - Real-Time Protection Audits and Blocks (BehaviorInfo)",
