@@ -18,7 +18,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-from graph_auth import AGENT_SPONSOR_TASK_IDS, classify_origin, get_graph_token, graph_batch, graph_get_all, graph_request, load_dotenv
+from graph_auth import AGENT_OWNER_NOTIFICATION_TASK_IDS, AGENT_SPONSOR_TASK_IDS, classify_origin, get_graph_token, graph_batch, graph_get_all, graph_request, load_dotenv
 from report_html import render_html
 from otel_probe import (
     OBSERVABILITY_BASE,
@@ -177,13 +177,24 @@ def detect_agent_lifecycle_workflows(workflows: list[dict], headers: dict) -> li
         body = r_wf.get("body")
         tasks = body.get("tasks", []) if r_wf.get("status") == 200 and isinstance(body, dict) else []
         tids = {str(t.get("taskDefinitionId") or "").lower() for t in tasks}
-        overlap = tids & AGENT_SPONSOR_TASK_IDS
+        sponsor_overlap = tids.intersection(AGENT_SPONSOR_TASK_IDS)
+        owner_overlap = tids.intersection(AGENT_OWNER_NOTIFICATION_TASK_IDS)
+        wf_text = " ".join([
+            str(wf.get("displayName") or ""),
+            str(wf.get("description") or ""),
+            *(str(t.get("displayName") or "") for t in tasks),
+            *(str(t.get("description") or "") for t in tasks),
+        ]).lower()
+        is_agent_owner_wf = bool(owner_overlap) and ("agent" in wf_text and "owner" in wf_text)
+        overlap = sponsor_overlap.union(owner_overlap if is_agent_owner_wf else set())
         if overlap:
+            role = "sponsor+owner" if (sponsor_overlap and is_agent_owner_wf) else ("sponsor" if sponsor_overlap else "owner")
             matched.append({
                 "id": wf["id"],
                 "displayName": wf.get("displayName"),
                 "category": wf.get("category"),
                 "isEnabled": wf.get("isEnabled"),
+                "workflowRole": role,
                 "matchedAgentTaskIds": sorted(overlap),
             })
     return matched

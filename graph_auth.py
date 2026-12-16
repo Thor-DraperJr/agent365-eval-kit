@@ -21,6 +21,14 @@ AGENT_SPONSOR_TASK_IDS: frozenset[str] = frozenset({
     "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",  # Notify cosponsors
 })
 
+# Official Microsoft Entra Lifecycle Workflow built-in manager notification taskDefinitionIds
+# used for Agent Owner leaver/mover handoff workflows (Entra does not yet ship native owner-transfer tasks)
+AGENT_OWNER_NOTIFICATION_TASK_IDS: frozenset[str] = frozenset({
+    "52853a3e-f4e5-4eb8-bb24-1ac09a1da935",  # Send email to manager before user's last day (Leaver)
+    "6f22ddd4-b3a5-47a4-a846-0d7c201a49ce",  # Send email to user's manager after their last day (Leaver)
+    "aab41899-9972-422a-9d97-f626014578b7",  # Send email to notify manager of user move (Mover)
+})
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from requests.adapters import HTTPAdapter
 

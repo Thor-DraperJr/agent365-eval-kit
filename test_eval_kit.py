@@ -234,6 +234,27 @@ class EvalA365Tests(unittest.TestCase):
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["id"], "wf-1")
         self.assertEqual(matched[0]["matchedAgentTaskIds"], ["b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a"])
+        self.assertEqual(matched[0]["workflowRole"], "sponsor")
+
+    def test_detect_agent_lifecycle_workflows_matches_owner_handoff_and_ignores_generic_hr(self):
+        workflows = [
+            {"id": "wf-owner", "displayName": "AI-LW03-OwnerLeaver", "description": "Agent technical owner leaves", "category": "leaver", "isEnabled": False},
+            {"id": "wf-hr", "displayName": "Standard Employee Leaver", "description": "Notify manager of departure", "category": "leaver", "isEnabled": True},
+        ]
+
+        def fake_batch(reqs, headers, **kwargs):
+            return {
+                "wf0": {"status": 200, "body": {"tasks": [{"taskDefinitionId": "52853a3e-f4e5-4eb8-bb24-1ac09a1da935", "displayName": "Notify manager to reassign agent ownership"}]}},
+                "wf1": {"status": 200, "body": {"tasks": [{"taskDefinitionId": "52853a3e-f4e5-4eb8-bb24-1ac09a1da935", "displayName": "Notify manager before last day"}]}},
+            }
+
+        with mock.patch.object(eval_a365, "graph_batch", side_effect=fake_batch):
+            matched = eval_a365.detect_agent_lifecycle_workflows(workflows, {})
+
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["id"], "wf-owner")
+        self.assertEqual(matched[0]["workflowRole"], "owner")
+        self.assertEqual(matched[0]["matchedAgentTaskIds"], ["52853a3e-f4e5-4eb8-bb24-1ac09a1da935"])
 
     def test_audit_agents_separates_owner_and_sponsor_errors_in_scorecard(self):
         agents = [
@@ -294,6 +315,37 @@ class ReportHtmlTests(unittest.TestCase):
 
 
 class DeployBaselinePoliciesTests(unittest.TestCase):
+    def test_deploy_lifecycle_workflows_creates_sponsor_and_owner_templates(self):
+        created: list[dict] = []
+
+        def fake_req(method, url, headers, body=None):
+            if method == "POST":
+                created.append(body)
+                return 201, {"id": f"id-{len(created)}"}
+            return 200, {"value": []}
+
+        with (
+            mock.patch.object(deploy_baseline_policies, "find_by_name", return_value=[]),
+            mock.patch.object(deploy_baseline_policies, "req", side_effect=fake_req),
+        ):
+            deploy_baseline_policies.deploy_lifecycle_workflows({}, "AI-Pilot", apply=True)
+
+        names = [wf["displayName"] for wf in created]
+        self.assertEqual(
+            names,
+            [
+                "AI-LW01-SponsorLeaver",
+                "AI-LW02-SponsorMover",
+                "AI-LW03-OwnerLeaver",
+                "AI-LW04-OwnerMover",
+            ],
+        )
+        owner_leaver = created[2]
+        owner_mover = created[3]
+        self.assertEqual(owner_leaver["executionConditions"]["trigger"]["offsetInDays"], -7)
+        self.assertEqual(owner_leaver["tasks"][0]["taskDefinitionId"], "52853a3e-f4e5-4eb8-bb24-1ac09a1da935")
+        self.assertEqual(owner_mover["tasks"][0]["taskDefinitionId"], "aab41899-9972-422a-9d97-f626014578b7")
+
     def test_req_delegates_to_shared_graph_request(self):
         with mock.patch.object(
             deploy_baseline_policies,

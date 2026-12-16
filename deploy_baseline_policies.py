@@ -7,8 +7,10 @@ in safe report-only or draft mode so the only remaining step is adding a pilot a
 Templates deployed (all prefixed 'A365-PoV-'):
   1. CA Policy 1 (report-only):  A365-PoV-CA-01: Block high-risk agent identities
   2. CA Policy 2 (report-only):  A365-PoV-CA-02: Block medium or high-risk pilot agents
-  3. Lifecycle Workflow 1 (draft): A365-PoV-LW-01: Agent Sponsor Leaves - Transfer Accountability (3 native tasks)
-  4. Lifecycle Workflow 2 (draft): A365-PoV-LW-02: Agent Sponsor Moves - Reconfirm Accountability (2 native tasks)
+  3. Lifecycle Workflow 1 (draft): AI-LW01-SponsorLeaver: Agent Sponsor Leaves - Transfer Accountability (3 native tasks)
+  4. Lifecycle Workflow 2 (draft): AI-LW02-SponsorMover: Agent Sponsor Moves - Reconfirm Accountability (2 native tasks)
+  5. Lifecycle Workflow 3 (draft): AI-LW03-OwnerLeaver: Agent Owner Leaves - Manager Handoff Notice (7d pre-departure)
+  6. Lifecycle Workflow 4 (draft): AI-LW04-OwnerMover: Agent Owner Moves - Manager Reconfirmation Notice
   5. Entitlement Catalog:          A365-PoV Agent Governance
   6. Access Package 1 (90d):       AI-AP01-Std-90d: Agent Standard Access (90d)  [+ Assignment Policy if --approver-user-id]
   7. Access Package 2 (24h JIT):   A365-PoV-AP-02: Agent Elevated Access (24h JIT) [+ Assignment Policy if --approver-user-id]
@@ -30,6 +32,8 @@ CA_HIGH_NAME = "AI-CA01-HighRisk"
 CA_MED_NAME = "AI-CA02-MedHighRisk"
 LW_LEAVER_NAME = "AI-LW01-SponsorLeaver"
 LW_MOVER_NAME = "AI-LW02-SponsorMover"
+LW_OWNER_LEAVER_NAME = "AI-LW03-OwnerLeaver"
+LW_OWNER_MOVER_NAME = "AI-LW04-OwnerMover"
 CAT_NAME = "AI-Agents"
 AP_STD_NAME = "AI-AP01-Std-90d"
 AP_JIT_NAME = "AI-AP02-JIT-24h"
@@ -217,6 +221,101 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
                     "isEnabled": True,
                     "taskDefinitionId": "ad3b85cd-75b1-43e7-b4b9-0e52faba3944",
                     "arguments": [],
+                },
+            ],
+        },
+        {
+            "displayName": LW_OWNER_LEAVER_NAME,
+            "description": "PoV template: 7 days before an agent technical owner leaves, notify their manager to reassign agent ownership in Entra or My Account.",
+            "category": "leaver",
+            "isEnabled": False,
+            "isSchedulingEnabled": False,
+            "executionConditions": {
+                "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
+                "scope": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
+                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
+                },
+                "trigger": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.timeBasedAttributeTrigger",
+                    "timeBasedAttribute": "employeeLeaveDateTime",
+                    "offsetInDays": -7,
+                },
+            },
+            "tasks": [
+                {
+                    "category": "leaver",
+                    "continueOnError": False,
+                    "description": "Notify manager 7 days before departing user's last day to reassign technical ownership of any Entra Agent Identities.",
+                    "displayName": "Notify manager to reassign agent ownership before departure",
+                    "executionSequence": 1,
+                    "isEnabled": True,
+                    "taskDefinitionId": "52853a3e-f4e5-4eb8-bb24-1ac09a1da935",
+                    "arguments": [
+                        {
+                            "name": "customSubject",
+                            "value": "Action required: Reassign AI agent ownership before {{userDisplayName}} departs",
+                        },
+                        {
+                            "name": "customBody",
+                            "value": (
+                                "Hello {{managerDisplayName}},\n\n"
+                                "{{userDisplayName}} is scheduled to leave the organization in 7 days. "
+                                "Please review any Microsoft Entra Agent Identities they technically own at "
+                                "https://myaccount.microsoft.com/agents (or via Entra ID > Agent identities) "
+                                "and assign a replacement technical owner before their last day to avoid orphaned agents.\n\n"
+                                "Note: Entra Lifecycle Workflows automatically transfer agent sponsorships, "
+                                "while technical agent ownership must be reassigned manually or via Graph API."
+                            ),
+                        },
+                        {"name": "locale", "value": "en-us"},
+                    ],
+                },
+            ],
+        },
+        {
+            "displayName": LW_OWNER_MOVER_NAME,
+            "description": "PoV template: when an agent technical owner changes department, notify their manager to confirm or reassign technical agent ownership.",
+            "category": "mover",
+            "isEnabled": False,
+            "isSchedulingEnabled": False,
+            "executionConditions": {
+                "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
+                "scope": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
+                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
+                },
+                "trigger": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.attributeChangeTrigger",
+                    "triggerAttributes": [{"name": "department"}],
+                },
+            },
+            "tasks": [
+                {
+                    "category": "mover",
+                    "continueOnError": False,
+                    "description": "Notify manager that a user changed department and may need technical agent ownership reassigned.",
+                    "displayName": "Notify manager of agent owner department change",
+                    "executionSequence": 1,
+                    "isEnabled": True,
+                    "taskDefinitionId": "aab41899-9972-422a-9d97-f626014578b7",
+                    "arguments": [
+                        {
+                            "name": "customSubject",
+                            "value": "Review AI agent technical ownership after {{userDisplayName}} role change",
+                        },
+                        {
+                            "name": "customBody",
+                            "value": (
+                                "Hello {{managerDisplayName}},\n\n"
+                                "{{userDisplayName}} recently changed department. "
+                                "Please review any Microsoft Entra Agent Identities they technically own at "
+                                "https://myaccount.microsoft.com/agents and confirm whether ownership should remain "
+                                "with them or be transferred to another technical owner."
+                            ),
+                        },
+                        {"name": "locale", "value": "en-us"},
+                    ],
                 },
             ],
         },
@@ -480,7 +579,7 @@ def delete_all(headers: dict) -> None:
         for p in find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName", ca_name, headers):
             st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identity/conditionalAccess/policies/{p['id']}", headers)
             print(f"[DELETE] CA Policy {ca_name} -> HTTP {st}")
-    for lw_name in (LW_LEAVER_NAME, LW_MOVER_NAME):
+    for lw_name in (LW_LEAVER_NAME, LW_MOVER_NAME, LW_OWNER_LEAVER_NAME, LW_OWNER_MOVER_NAME):
         for w in find_by_name("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName", lw_name, headers):
             st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows/{w['id']}", headers)
             print(f"[DELETE] Lifecycle Workflow {lw_name} -> HTTP {st}")
