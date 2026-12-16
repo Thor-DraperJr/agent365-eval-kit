@@ -7,8 +7,10 @@ in safe report-only or draft mode so the only remaining step is adding a pilot a
 Templates deployed (all prefixed 'A365-PoV-'):
   1. CA Policy 1 (report-only):  A365-PoV-CA-01: Block high-risk agent identities
   2. CA Policy 2 (report-only):  A365-PoV-CA-02: Block medium or high-risk pilot agents
-  3. Lifecycle Workflow 1 (draft): A365-PoV-LW-01: Agent Sponsor Leaves - Transfer Accountability (3 native tasks)
-  4. Lifecycle Workflow 2 (draft): A365-PoV-LW-02: Agent Sponsor Moves - Reconfirm Accountability (2 native tasks)
+  3. Lifecycle Workflow 1 (draft): AI-LW01-SponsorLeaver: Agent Sponsor Leaves - Transfer Accountability (3 native tasks)
+  4. Lifecycle Workflow 2 (draft): AI-LW02-SponsorMover: Agent Sponsor Moves - Reconfirm Accountability (2 native tasks)
+  5. Lifecycle Workflow 3 (draft): AI-LW03-OwnerLeaver: Agent Owner Leaves - Manager Handoff Notice (7d pre-departure)
+  6. Lifecycle Workflow 4 (draft): AI-LW04-OwnerMover: Agent Owner Moves - Manager Reconfirmation Notice
   5. Entitlement Catalog:          A365-PoV Agent Governance
   6. Access Package 1 (90d):       AI-AP01-Std-90d: Agent Standard Access (90d)  [+ Assignment Policy if --approver-user-id]
   7. Access Package 2 (24h JIT):   A365-PoV-AP-02: Agent Elevated Access (24h JIT) [+ Assignment Policy if --approver-user-id]
@@ -24,13 +26,14 @@ import argparse
 import shutil
 import subprocess
 import time
-import requests
-from graph_auth import get_graph_token, graph_get_all
+from graph_auth import get_graph_token, graph_get_all, graph_request
 
 CA_HIGH_NAME = "AI-CA01-HighRisk"
 CA_MED_NAME = "AI-CA02-MedHighRisk"
 LW_LEAVER_NAME = "AI-LW01-SponsorLeaver"
 LW_MOVER_NAME = "AI-LW02-SponsorMover"
+LW_OWNER_LEAVER_NAME = "AI-LW03-OwnerLeaver"
+LW_OWNER_MOVER_NAME = "AI-LW04-OwnerMover"
 CAT_NAME = "AI-Agents"
 AP_STD_NAME = "AI-AP01-Std-90d"
 AP_JIT_NAME = "AI-AP02-JIT-24h"
@@ -40,12 +43,15 @@ GSA_PROF_NAME = "AI-GSA01-MCP"
 
 
 def req(method: str, url: str, headers: dict, body: dict | None = None) -> tuple[int, dict | str]:
-    r = requests.request(method, url, headers=headers, json=body, timeout=25)
-    try:
-        data = r.json() if r.text else {}
-    except Exception:
-        data = r.text[:400]
-    return r.status_code, data
+    res = graph_request(method, url, headers, json_body=body, timeout=25)
+    raw = res.get("body")
+    return int(res.get("status") or 0), raw if isinstance(raw, (dict, str)) else {}
+
+
+def get_all(url: str, headers: dict) -> tuple[int, dict | str]:
+    res = graph_get_all(url, headers, timeout=30, max_pages=25)
+    raw = res.get("body")
+    return int(res.get("status") or 0), raw if isinstance(raw, (dict, str)) else {}
 
 
 
@@ -218,6 +224,101 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
                 },
             ],
         },
+        {
+            "displayName": LW_OWNER_LEAVER_NAME,
+            "description": "PoV template: 7 days before an agent technical owner leaves, notify their manager to reassign agent ownership in Entra or My Account.",
+            "category": "leaver",
+            "isEnabled": False,
+            "isSchedulingEnabled": False,
+            "executionConditions": {
+                "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
+                "scope": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
+                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
+                },
+                "trigger": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.timeBasedAttributeTrigger",
+                    "timeBasedAttribute": "employeeLeaveDateTime",
+                    "offsetInDays": -7,
+                },
+            },
+            "tasks": [
+                {
+                    "category": "leaver",
+                    "continueOnError": False,
+                    "description": "Notify manager 7 days before departing user's last day to reassign technical ownership of any Entra Agent Identities.",
+                    "displayName": "Notify manager to reassign agent ownership before departure",
+                    "executionSequence": 1,
+                    "isEnabled": True,
+                    "taskDefinitionId": "52853a3e-f4e5-4eb8-bb24-1ac09a1da935",
+                    "arguments": [
+                        {
+                            "name": "customSubject",
+                            "value": "Action required: Reassign AI agent ownership before {{userDisplayName}} departs",
+                        },
+                        {
+                            "name": "customBody",
+                            "value": (
+                                "Hello {{managerDisplayName}},\n\n"
+                                "{{userDisplayName}} is scheduled to leave the organization in 7 days. "
+                                "Please review any Microsoft Entra Agent Identities they technically own at "
+                                "https://myaccount.microsoft.com/agents (or via Entra ID > Agent identities) "
+                                "and assign a replacement technical owner before their last day to avoid orphaned agents.\n\n"
+                                "Note: Entra Lifecycle Workflows automatically transfer agent sponsorships, "
+                                "while technical agent ownership must be reassigned manually or via Graph API."
+                            ),
+                        },
+                        {"name": "locale", "value": "en-us"},
+                    ],
+                },
+            ],
+        },
+        {
+            "displayName": LW_OWNER_MOVER_NAME,
+            "description": "PoV template: when an agent technical owner changes department, notify their manager to confirm or reassign technical agent ownership.",
+            "category": "mover",
+            "isEnabled": False,
+            "isSchedulingEnabled": False,
+            "executionConditions": {
+                "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
+                "scope": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
+                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
+                },
+                "trigger": {
+                    "@odata.type": "#microsoft.graph.identityGovernance.attributeChangeTrigger",
+                    "triggerAttributes": [{"name": "department"}],
+                },
+            },
+            "tasks": [
+                {
+                    "category": "mover",
+                    "continueOnError": False,
+                    "description": "Notify manager that a user changed department and may need technical agent ownership reassigned.",
+                    "displayName": "Notify manager of agent owner department change",
+                    "executionSequence": 1,
+                    "isEnabled": True,
+                    "taskDefinitionId": "aab41899-9972-422a-9d97-f626014578b7",
+                    "arguments": [
+                        {
+                            "name": "customSubject",
+                            "value": "Review AI agent technical ownership after {{userDisplayName}} role change",
+                        },
+                        {
+                            "name": "customBody",
+                            "value": (
+                                "Hello {{managerDisplayName}},\n\n"
+                                "{{userDisplayName}} recently changed department. "
+                                "Please review any Microsoft Entra Agent Identities they technically own at "
+                                "https://myaccount.microsoft.com/agents and confirm whether ownership should remain "
+                                "with them or be transferred to another technical owner."
+                            ),
+                        },
+                        {"name": "locale", "value": "en-us"},
+                    ],
+                },
+            ],
+        },
     ]
 
     for wf in workflows:
@@ -236,7 +337,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
 
 
 def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, duration_days: int, approver_user_id: str, apply: bool) -> None:
-    st, data = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap_id}'", headers)
+    st, data = get_all(f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap_id}'", headers)
     if st == 200 and isinstance(data, dict):
         for p in data.get("value", []):
             if p.get("displayName") == policy_name:
@@ -286,7 +387,7 @@ def ensure_assignment_policy(headers: dict, ap_id: str, policy_name: str, durati
 
 def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
     """Deploy non-disruptive GSA MCP Firewall templates (default allow/bypass, profile disabled)."""
-    st_m, dm = req("GET", "https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", headers)
+    st_m, dm = get_all("https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", headers)
     if st_m in (403, 404):
         print(f"[SKIP]   GSA MCP Firewall API unavailable on this tenant (HTTP {st_m}); skipping AI-MCP01/TLS01/GSA01.")
         return
@@ -311,7 +412,7 @@ def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
         else:
             print(f"[CREATE] GSA MCP Policy (defaultAction=allow): {MCP_POL_NAME} (id={data.get('id')})")
 
-    st_t, dt = req("GET", "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", headers)
+    st_t, dt = get_all("https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", headers)
     if st_t == 200 and isinstance(dt, dict):
         existing_tls = [x for x in dt.get("value", []) if x.get("name") == TLS_POL_NAME]
         if existing_tls:
@@ -330,7 +431,7 @@ def deploy_gsa_mcp_templates(headers: dict, apply: bool) -> None:
             else:
                 print(f"[CREATE] GSA TLS Inspection Policy (defaultAction=bypass): {TLS_POL_NAME} (id={data.get('id')})")
 
-    st_p, dp_data = req("GET", "https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,priority,state", headers)
+    st_p, dp_data = get_all("https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,priority,state", headers)
     if st_p == 200 and isinstance(dp_data, dict):
         profs = dp_data.get("value", [])
         existing_prof = [x for x in profs if x.get("name") == GSA_PROF_NAME]
@@ -478,14 +579,14 @@ def delete_all(headers: dict) -> None:
         for p in find_by_name("https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$select=id,displayName", ca_name, headers):
             st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identity/conditionalAccess/policies/{p['id']}", headers)
             print(f"[DELETE] CA Policy {ca_name} -> HTTP {st}")
-    for lw_name in (LW_LEAVER_NAME, LW_MOVER_NAME):
+    for lw_name in (LW_LEAVER_NAME, LW_MOVER_NAME, LW_OWNER_LEAVER_NAME, LW_OWNER_MOVER_NAME):
         for w in find_by_name("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName", lw_name, headers):
             st, _ = req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows/{w['id']}", headers)
             print(f"[DELETE] Lifecycle Workflow {lw_name} -> HTTP {st}")
     for ap_name in (AP_STD_NAME, AP_JIT_NAME):
         for ap in find_by_name("https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement/accessPackages?$select=id,displayName", ap_name, headers):
             # Delete any assignment policies attached to the package first
-            st_p, pdata = req("GET", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap['id']}'", headers)
+            st_p, pdata = get_all(f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies?$filter=accessPackageId eq '{ap['id']}'", headers)
             if st_p == 200 and isinstance(pdata, dict):
                 for pol in pdata.get("value", []):
                     req("DELETE", f"https://graph.microsoft.com/beta/identityGovernance/entitlementManagement/accessPackageAssignmentPolicies/{pol['id']}", headers)
@@ -500,7 +601,7 @@ def delete_all(headers: dict) -> None:
         ("https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name", MCP_POL_NAME, "GSA MCP Policy"),
         ("https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name", TLS_POL_NAME, "GSA TLS Policy"),
     ]:
-        st_g, dg = req("GET", ep, headers)
+        st_g, dg = get_all(ep, headers)
         if st_g == 200 and isinstance(dg, dict):
             base = ep.split("?")[0]
             for item in dg.get("value", []):

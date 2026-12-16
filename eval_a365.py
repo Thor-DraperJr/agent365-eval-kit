@@ -18,8 +18,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import requests
-from graph_auth import AGENT_SPONSOR_TASK_IDS, classify_origin, get_graph_token, graph_batch, graph_get_all, graph_request, load_dotenv
+from graph_auth import AGENT_OWNER_NOTIFICATION_TASK_IDS, AGENT_SPONSOR_TASK_IDS, classify_origin, get_graph_token, graph_batch, graph_get_all, graph_request, load_dotenv
 from report_html import render_html
 from otel_probe import (
     OBSERVABILITY_BASE,
@@ -71,7 +70,8 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
     group_cosponsor_count = 0
     high_risk_agents: list[dict] = []
     by_origin: dict[str, int] = {}
-    errors = 0
+    owner_errors = 0
+    sponsor_errors = 0
     owner_err_status = 0
     sponsor_err_status = 0
     role_err_status = 0 if role_map_status == 200 else role_map_status
@@ -109,15 +109,18 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
         name = a.get("displayName") or aid or "unknown"
         r_own = batch_res.get(f"o{idx}", {"status": 0, "body": "Missing"})
         r_spn = batch_res.get(f"s{idx}", {"status": 0, "body": "Missing"})
-        if r_own["status"] != 200 or r_spn["status"] != 200:
-            errors += 1
-            if r_own["status"] != 200 and not owner_err_status:
+        if r_own["status"] != 200:
+            owner_errors += 1
+            if not owner_err_status:
                 owner_err_status = int(r_own["status"])
-            if r_spn["status"] != 200 and not sponsor_err_status:
+        elif not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
+            missing_owner.append(name)
+
+        if r_spn["status"] != 200:
+            sponsor_errors += 1
+            if not sponsor_err_status:
                 sponsor_err_status = int(r_spn["status"])
         else:
-            if not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
-                missing_owner.append(name)
             spn_vals = r_spn["body"].get("value", []) if isinstance(r_spn["body"], dict) else []
             if not spn_vals:
                 missing_sponsor.append(name)
@@ -145,11 +148,56 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
         "missing_owner_sample": missing_owner[:5],
         "missing_sponsor_sample": missing_sponsor[:5],
         "high_risk_agents": high_risk_agents,
-        "errors": errors,
+        "errors": owner_errors + sponsor_errors,
+        "owner_errors": owner_errors,
+        "sponsor_errors": sponsor_errors,
         "owner_err_status": owner_err_status,
         "sponsor_err_status": sponsor_err_status,
         "role_err_status": role_err_status,
     }
+
+
+def detect_agent_lifecycle_workflows(workflows: list[dict], headers: dict) -> list[dict]:
+    """Identify Lifecycle Workflows containing agent sponsor tasks via Graph $batch."""
+    valid_wfs = [wf for wf in workflows if wf.get("id")]
+    if not valid_wfs:
+        return []
+    batch_reqs = [
+        {
+            "id": f"wf{idx}",
+            "method": "GET",
+            "url": f"/identityGovernance/lifecycleWorkflows/workflows/{wf['id']}?$expand=tasks",
+        }
+        for idx, wf in enumerate(valid_wfs)
+    ]
+    batch_res = graph_batch(batch_reqs, headers, api_version="beta", batch_size=20, max_workers=4)
+    matched: list[dict] = []
+    for idx, wf in enumerate(valid_wfs):
+        r_wf = batch_res.get(f"wf{idx}") or {}
+        body = r_wf.get("body")
+        tasks = body.get("tasks", []) if r_wf.get("status") == 200 and isinstance(body, dict) else []
+        tids = {str(t.get("taskDefinitionId") or "").lower() for t in tasks}
+        sponsor_overlap = tids.intersection(AGENT_SPONSOR_TASK_IDS)
+        owner_overlap = tids.intersection(AGENT_OWNER_NOTIFICATION_TASK_IDS)
+        wf_text = " ".join([
+            str(wf.get("displayName") or ""),
+            str(wf.get("description") or ""),
+            *(str(t.get("displayName") or "") for t in tasks),
+            *(str(t.get("description") or "") for t in tasks),
+        ]).lower()
+        is_agent_owner_wf = bool(owner_overlap) and ("agent" in wf_text and "owner" in wf_text)
+        overlap = sponsor_overlap.union(owner_overlap if is_agent_owner_wf else set())
+        if overlap:
+            role = "sponsor+owner" if (sponsor_overlap and is_agent_owner_wf) else ("sponsor" if sponsor_overlap else "owner")
+            matched.append({
+                "id": wf["id"],
+                "displayName": wf.get("displayName"),
+                "category": wf.get("category"),
+                "isEnabled": wf.get("isEnabled"),
+                "workflowRole": role,
+                "matchedAgentTaskIds": sorted(overlap),
+            })
+    return matched
 
 
 def analyze_agent_ca_coverage(ca_policies: list[dict]) -> dict:
@@ -210,7 +258,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         rows.append(("UC-01", "Discover agent sprawl & risk", v1, m1))
 
     # UC-02: Mandatory human sponsor governance
-    if audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
+    sponsor_errs = audit.get("sponsor_errors", audit.get("errors", 0))
+    if sponsor_errs == 0 and st("UC-01_agentIdentities") == 200:
         tot = audit.get("total", 0)
         ms = audit.get("missing_sponsor_count", 0)
         if ms == 0:
@@ -218,7 +267,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-02", "Mandatory human sponsor", "GAP", f"{ms}/{tot} agents missing sponsor (run bulk_assign_owners.py)"))
     else:
-        c2 = int(audit.get("sponsor_err_status") or 0) or st("UC-01_agentIdentities")
+        c2 = int(audit.get("sponsor_err_status") or 0) or int(audit.get("owner_err_status") or 0) or st("UC-01_agentIdentities")
         v2, m2 = perm_or_fail(c2, "AgentIdentity.Read.All")
         rows.append(("UC-02", "Mandatory human sponsor", v2, m2))
 
@@ -601,7 +650,7 @@ def main() -> None:
         "UC-04_agentsInfoRisks": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | mv-expand r = RiskIndicators | extend rj = parse_json(tostring(r)) | where isnotempty(tostring(rj['title'])) | summarize Count=count() by RiskTitle=tostring(rj['title']), Severity=tostring(rj['severity']), IsBlastRadius=tostring(rj['isBlastRadius']), IsExposure=tostring(rj['isExposure']) | top 10 by Count desc"}),
         "UC-04_alertsV2": call("GET", "https://graph.microsoft.com/v1.0/security/alerts_v2?$top=5&$select=id,title,severity,status,serviceSource", h),
         "UC-04_incidents": call("GET", "https://graph.microsoft.com/v1.0/security/incidents?$top=5&$select=id,displayName,severity,status", h),
-        "UC-05_sensitivityLabels": call("GET", "https://graph.microsoft.com/v1.0/security/dataSecurityAndGovernance/sensitivityLabels?$select=id,name,isEnabled", h),
+        "UC-05_sensitivityLabels": call_all("https://graph.microsoft.com/v1.0/security/dataSecurityAndGovernance/sensitivityLabels?$select=id,name,isEnabled", h),
         "UC-06_directoryAudits": call("GET", "https://graph.microsoft.com/v1.0/auditLogs/directoryAudits?$top=10", h),
         "UC-06_lifecycleWorkflows": call_all("https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows?$select=id,displayName,category,isEnabled", h),
         "UC-06_deletedAgentIdentities": call_all("https://graph.microsoft.com/beta/directory/deletedItems/microsoft.graph.servicePrincipal?$select=id,displayName,deletedDateTime,servicePrincipalType&$top=999", h, max_pages=100),
@@ -611,11 +660,11 @@ def main() -> None:
         "UC-17_intuneDevices": call("GET", "https://graph.microsoft.com/v1.0/deviceManagement/deviceCompliancePolicyDeviceStateSummary", h),
         "UC-08_localAgents": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | where Platform == 'LocalAgents' | summarize arg_max(Timestamp, *) by AgentId | project Name, Version, LifecycleStatus, Model, McpServers | top 15 by Name asc"}),
         "UC-08_tvmShadowAi": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "DeviceTvmSoftwareInventory | where SoftwareName has_any ('ollama', 'claude', 'chatgpt', 'openclaw', 'lmstudio', 'cursor') | summarize Devices=dcount(DeviceId) by SoftwareVendor, SoftwareName | top 15 by Devices desc"}),
-        "UC-12_mcpPolicies": call("GET", "https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name,settings", h),
-        "UC-12_tlsInspectionPolicies": call("GET", "https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name,settings", h),
-        "UC-12_gsaFilteringProfiles": call("GET", "https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,state&$expand=policies", h),
-        "UC-17_gsaProfiles": call("GET", "https://graph.microsoft.com/beta/networkAccess/forwardingProfiles?$select=name,state,trafficForwardingType", h),
-        "UC-20_ediscoveryCases": call("GET", "https://graph.microsoft.com/v1.0/security/cases/ediscoveryCases?$select=id,displayName,status", h),
+        "UC-12_mcpPolicies": call_all("https://graph.microsoft.com/beta/networkAccess/mcpPolicies?$select=id,name,settings", h),
+        "UC-12_tlsInspectionPolicies": call_all("https://graph.microsoft.com/beta/networkAccess/tlsInspectionPolicies?$select=id,name,settings", h),
+        "UC-12_gsaFilteringProfiles": call_all("https://graph.microsoft.com/beta/networkAccess/filteringProfiles?$select=id,name,state&$expand=policies", h),
+        "UC-17_gsaProfiles": call_all("https://graph.microsoft.com/beta/networkAccess/forwardingProfiles?$select=name,state,trafficForwardingType", h),
+        "UC-20_ediscoveryCases": call_all("https://graph.microsoft.com/v1.0/security/cases/ediscoveryCases?$select=id,displayName,status", h),
     }
 
     if report["UC-01_agentIdentities"]["status"] == 200:
@@ -645,24 +694,11 @@ def main() -> None:
         ro_summary["policies"] = sorted(agg.values(), key=lambda x: (-x["wouldBlock"], -x["wouldPass"], x["displayName"]))[:10]
     report["caReportOnlySummary"] = ro_summary
 
-    # UC-06 capability-based Lifecycle Workflow detection (uses shared AGENT_SPONSOR_TASK_IDS)
+    # UC-06 capability-based Lifecycle Workflow detection (uses shared AGENT_SPONSOR_TASK_IDS via $batch)
     agent_lw_cap = []
     if report["UC-06_lifecycleWorkflows"]["status"] == 200:
-        for wf in (report["UC-06_lifecycleWorkflows"].get("body") or {}).get("value", []):
-            wf_id = wf.get("id")
-            if not wf_id:
-                continue
-            r_wf = call("GET", f"https://graph.microsoft.com/beta/identityGovernance/lifecycleWorkflows/workflows/{wf_id}?$expand=tasks", h)
-            tasks = (r_wf.get("body") or {}).get("tasks", []) if r_wf.get("status") == 200 else []
-            tids = {str(t.get("taskDefinitionId") or "").lower() for t in tasks}
-            if tids & AGENT_SPONSOR_TASK_IDS:
-                agent_lw_cap.append({
-                    "id": wf_id,
-                    "displayName": wf.get("displayName"),
-                    "category": wf.get("category"),
-                    "isEnabled": wf.get("isEnabled"),
-                    "matchedAgentTaskIds": sorted(tids & AGENT_SPONSOR_TASK_IDS),
-                })
+        wfs = (report["UC-06_lifecycleWorkflows"].get("body") or {}).get("value", [])
+        agent_lw_cap = detect_agent_lifecycle_workflows(wfs, h)
     report["agentLifecycleWorkflows"] = agent_lw_cap
 
     if report["UC-03_conditionalAccess"]["status"] == 200:

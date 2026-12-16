@@ -187,28 +187,44 @@ def render_html(
 
     # Pre-Enforcement Readiness (100% capability-based CA & Lifecycle detection)
     ai_risks_all = _body(report, "UC-04_agentsInfoRisks").get("results", [])
-    dormant_cnt = sum(int(r.get("Count", 0)) for r in ai_risks_all if "dormant" in str(r.get("RiskTitle", "")).lower())
+    dormant_cnt = sum(int(r.get("Count") or 0) for r in ai_risks_all if "dormant" in str(r.get("RiskTitle", "")).lower())
     custom_bp = len(_body(report, "UC-01_agentBlueprints").get("value", []))
 
     agent_ca_cov = report.get("agentCaCoverage") or {}
     agent_ca_names = {n for n in (agent_ca_cov.get("names") or []) if n} | {
         p.get("displayName") for p in (agent_ca_cov.get("policies") or []) if isinstance(p, dict) and p.get("displayName")
     }
+    ca_enforced = int(agent_ca_cov.get("agent_ca_enforced") or 0)
+    ca_ro = int(agent_ca_cov.get("agent_ca_report_only") or 0)
     ro_sum = report.get("caReportOnlySummary") or {}
     ro_pols = ro_sum.get("policies") or []
     ro_sampled = ro_sum.get("signInsSampled", 0)
     matched_ro = [p for p in ro_pols if p["displayName"] in agent_ca_names]
-    ro_wb = sum(int(p.get("wouldBlock", 0)) for p in matched_ro)
+    ro_wb = sum(int(p.get("wouldBlock") or 0) for p in matched_ro)
     ro_detail = "; ".join(
         f"{p['displayName']}: {p['wouldBlock']} would-block / {p['notApplied']} not-applied"
         for p in matched_ro[:5]
-    ) or f"{len(agent_ca_names)} capability-matched agent CA policies; {ro_wb} would-block in last {ro_sampled} SP sign-ins"
+    ) or f"{len(agent_ca_names)} capability-matched agent CA policies ({ca_enforced} enforced, {ca_ro} report-only); {ro_wb} would-block in last {ro_sampled} SP sign-ins"
 
     min_sp_status = "SAFE TO ENABLE" if ms == 0 else f"BACKFILL FIRST ({ms})"
     min_sp_cls = "st-pass" if ms == 0 else "st-gap"
     inact_cls = "st-ready" if (dormant_cnt > 0 or mo > 0) else "st-pass"
-    ca_cls = "st-pass" if (len(agent_ca_names) > 0 and ro_wb == 0) else ("st-gap" if len(agent_ca_names) == 0 else "st-ready")
-    ca_label = "NO AGENT CA" if len(agent_ca_names) == 0 else f"{ro_wb} WOULD-BLOCK"
+    if len(agent_ca_names) == 0:
+        ca_mode = "Not Configured"
+        ca_cls = "st-gap"
+        ca_label = "NO AGENT CA"
+    elif ca_enforced > 0 and ca_ro == 0:
+        ca_mode = "Enforced"
+        ca_cls = "st-pass"
+        ca_label = f"{ca_enforced} ENFORCED"
+    elif ca_enforced > 0:
+        ca_mode = "Mixed"
+        ca_cls = "st-pass" if ro_wb == 0 else "st-ready"
+        ca_label = f"{ca_enforced} ENFORCED / {ro_wb} WOULD-BLOCK"
+    else:
+        ca_mode = "Report-Only"
+        ca_cls = "st-pass" if ro_wb == 0 else "st-ready"
+        ca_label = f"{ro_wb} WOULD-BLOCK"
 
     readiness_html = f"""
     <section class="sec">
@@ -218,8 +234,8 @@ def render_html(
         <tbody>
           <tr>
             <td class="fw">Agent Conditional Access</td>
-            <td class="muted">Report-Only</td>
-            <td><span class="st {ca_cls}"><span class="dot"></span>{ca_label}</span></td>
+            <td class="muted">{_esc(ca_mode)}</td>
+            <td><span class="st {ca_cls}"><span class="dot"></span>{_esc(ca_label)}</span></td>
             <td>Detected <strong>{len(agent_ca_names)}</strong> policies targeting <span class="mono">agentIdServicePrincipals</span>. Sampled last {ro_sampled} SP sign-ins: {_esc(ro_detail)}.</td>
           </tr>
           <tr>

@@ -15,8 +15,7 @@ import argparse
 import json
 import os
 import time
-import requests
-from graph_auth import get_graph_token, load_dotenv
+from graph_auth import get_graph_token, graph_request, load_dotenv
 from otel_probe import (
     OBSERVABILITY_BASE,
     OBSERVABILITY_SCOPE,
@@ -25,6 +24,161 @@ from otel_probe import (
 )
 
 BETA = "https://graph.microsoft.com/beta"
+
+
+def _delete_sandbox_sp(sp_id: str, headers: dict[str, str], attempts: int = 5, delay_s: float = 3.0) -> int:
+    """Best-effort retry delete for temporary sandbox service principals."""
+    last_status = 0
+    for idx in range(attempts):
+        res = graph_request("DELETE", f"{BETA}/servicePrincipals/{sp_id}", headers, timeout=20)
+        last_status = int(res.get("status") or 0)
+        if last_status in (200, 204, 404):
+            return last_status
+        if idx < attempts - 1 and delay_s > 0:
+            time.sleep(delay_s)
+    return last_status
+
+
+def discover_blueprint_app_id(headers: dict[str, str]) -> str | None:
+    res = graph_request(
+        "GET",
+        f"{BETA}/applications/microsoft.graph.agentIdentityBlueprint?$select=appId,displayName",
+        headers,
+        timeout=20,
+    )
+    body = res.get("body")
+    if res.get("status") == 200 and isinstance(body, dict) and body.get("value"):
+        return body["value"][0].get("appId")
+    return None
+
+
+def run_sponsor_gate(bp_id: str | None, headers: dict[str, str], *, cleanup_delay_s: float = 2.0) -> dict:
+    """Test 1 (UC-02): Attempt sponsorless agentIdentity creation and verify Entra rejects it."""
+    print("\n[Test 1: UC-02] Native mandatory sponsor enforcement (negative test)...")
+    if not bp_id:
+        print("  SKIP: No Agent Identity Blueprint found in tenant; pass --blueprint-app-id to run.")
+        return {"status": "SKIP"}
+
+    res = graph_request(
+        "POST",
+        f"{BETA}/servicePrincipals/microsoft.graph.agentIdentity",
+        headers,
+        {"displayName": "A365-PoV-NoSponsor-NegativeTest", "agentIdentityBlueprintId": bp_id},
+        timeout=20,
+    )
+    status = int(res.get("status") or 0)
+    body = res.get("body")
+    if status in (200, 201) and isinstance(body, dict) and body.get("id"):
+        created_id = body["id"]
+        if cleanup_delay_s > 0:
+            time.sleep(cleanup_delay_s)
+        del_status = _delete_sandbox_sp(created_id, headers, attempts=5, delay_s=cleanup_delay_s)
+        msg = "Tenant/blueprint allowed sponsorless agent creation (HTTP 201); cleaned up test object."
+        print(f"  GAP: {msg} (cleanup HTTP {del_status})")
+        return {"passed": False, "verdict": "GAP", "http_status": status, "cleanup_status": del_status, "message": msg}
+
+    err_msg = (body.get("error") or {}).get("message", "") if isinstance(body, dict) else str(body or "")
+    passed = status == 400 and "sponsor" in err_msg.lower()
+    print(f"  {'PASS' if passed else 'FAIL'}: HTTP {status} -> {err_msg}")
+    return {"passed": passed, "http_status": status, "message": err_msg}
+
+
+def run_kill_switch(
+    bp_id: str | None,
+    sponsor_user_id: str | None,
+    headers: dict[str, str],
+    *,
+    poll_delay_s: float = 3.0,
+) -> dict:
+    """Test 2 (UC-06): Create disposable sandbox agent, disable it, verify, and always delete."""
+    print("\n[Test 2: UC-06] Agent lifecycle kill-switch (create -> disable -> verify -> delete)...")
+    if not sponsor_user_id or not bp_id:
+        print("  SKIP: Pass --sponsor-user-id <entra-user-object-id> (with an existing blueprint) to run live kill-switch proof.")
+        return {"status": "SKIP"}
+
+    sandbox_id = None
+    try:
+        r_cre = graph_request(
+            "POST",
+            f"{BETA}/servicePrincipals/microsoft.graph.agentIdentity",
+            headers,
+            {
+                "displayName": "A365-PoV-Sandbox-KillSwitch",
+                "agentIdentityBlueprintId": bp_id,
+                "sponsors@odata.bind": [f"https://graph.microsoft.com/v1.0/users/{sponsor_user_id}"],
+            },
+            timeout=20,
+        )
+        cre_status = int(r_cre.get("status") or 0)
+        cre_body = r_cre.get("body")
+        if cre_status not in (200, 201) or not isinstance(cre_body, dict) or not cre_body.get("id"):
+            raise RuntimeError(f"Sandbox create failed (HTTP {cre_status}): {str(cre_body)[:300]}")
+        sandbox_id = cre_body["id"]
+        print(f"  1/3 Created sandbox agent (id={sandbox_id})")
+
+        dis_status = 0
+        dis_body: object = ""
+        for _ in range(6):
+            if poll_delay_s > 0:
+                time.sleep(poll_delay_s)
+            r_dis = graph_request(
+                "PATCH",
+                f"{BETA}/servicePrincipals/{sandbox_id}",
+                headers,
+                {"accountEnabled": False},
+                timeout=20,
+            )
+            dis_status = int(r_dis.get("status") or 0)
+            dis_body = r_dis.get("body")
+            if 200 <= dis_status < 300:
+                break
+            if dis_status != 404:
+                break
+        if not (200 <= dis_status < 300):
+            raise RuntimeError(f"Disable failed (HTTP {dis_status}): {str(dis_body)[:300]}")
+
+        disabled_ok = False
+        acct_state = None
+        for _ in range(4):
+            if poll_delay_s > 0:
+                time.sleep(poll_delay_s)
+            r_chk = graph_request(
+                "GET",
+                f"{BETA}/servicePrincipals/{sandbox_id}?$select=id,accountEnabled",
+                headers,
+                timeout=20,
+            )
+            chk_body = r_chk.get("body")
+            if r_chk.get("status") == 200 and isinstance(chk_body, dict):
+                acct_state = chk_body.get("accountEnabled")
+                if acct_state is False:
+                    disabled_ok = True
+                    break
+        print(f"  2/3 Disabled sandbox agent -> accountEnabled={acct_state} ({'PASS' if disabled_ok else 'FAIL'})")
+        return {"passed": disabled_ok, "sandbox_id": sandbox_id, "accountEnabled": acct_state}
+    finally:
+        if sandbox_id:
+            del_status = _delete_sandbox_sp(sandbox_id, headers, attempts=5, delay_s=poll_delay_s)
+            print(f"  3/3 Deleted sandbox agent -> HTTP {del_status}")
+
+
+def run_otel_proof(tenant_id: str, client_id: str, otel_headers: dict[str, str]) -> dict:
+    """Test 3 (UC-11/UC-16): Emit tagged synthetic OTLP span and interpret sink routing."""
+    print("\n[Test 3: UC-11/UC-16] Live OTel telemetry routing (Defender / Sentinel / Purview)...")
+    payload, trace_id, span_id = build_synthetic_otlp_payload(client_id, "A365-PoV-Active-Proof", None)
+    r_tr = graph_request(
+        "POST",
+        f"{OBSERVABILITY_BASE}/tenants/{tenant_id}/otlp/agents/{client_id}/traces?api-version=1",
+        otel_headers,
+        payload,
+        timeout=25,
+    )
+    tr_status = int(r_tr.get("status") or 0)
+    tr_body = r_tr.get("body")
+    verdict, sinks = interpret_trace_response(tr_status, tr_body)
+    print(f"  {verdict}")
+    print(f"  Trace ID: {trace_id} | Sinks: {', '.join(sinks)}")
+    return {"http_status": tr_status, "trace_id": trace_id, "span_id": span_id, "sinks": sinks, "verdict": verdict}
 
 
 def main() -> None:
@@ -40,112 +194,15 @@ def main() -> None:
     token = get_graph_token()
     h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json", "OData-Version": "4.0"}
 
-    bp_id = args.blueprint_app_id
-    if not bp_id:
-        r_bp = requests.get(f"{BETA}/applications/microsoft.graph.agentIdentityBlueprint?$select=appId,displayName", headers=h, timeout=20)
-        if r_bp.ok and r_bp.json().get("value"):
-            bp_id = r_bp.json()["value"][0]["appId"]
-
+    bp_id = args.blueprint_app_id or discover_blueprint_app_id(h)
     evidence: dict = {"tenant_id": tenant_id, "blueprint_app_id": bp_id}
 
-    # Test 1: UC-02 Native Sponsor Gate (Negative Test)
-    print("\n[Test 1: UC-02] Native mandatory sponsor enforcement (negative test)...")
-    if not bp_id:
-        print("  SKIP: No Agent Identity Blueprint found in tenant; pass --blueprint-app-id to run.")
-        evidence["UC-02_sponsor_gate"] = {"status": "SKIP"}
-    else:
-        r_neg = requests.post(
-            f"{BETA}/servicePrincipals/microsoft.graph.agentIdentity",
-            headers=h,
-            json={"displayName": "A365-PoV-NoSponsor-NegativeTest", "agentIdentityBlueprintId": bp_id},
-            timeout=20,
-        )
-        body_neg = r_neg.json() if r_neg.text else {}
-        if r_neg.status_code in (200, 201) and isinstance(body_neg, dict) and body_neg.get("id"):
-            created_id = body_neg["id"]
-            for _ in range(5):
-                time.sleep(2)
-                if requests.delete(f"{BETA}/servicePrincipals/{created_id}", headers=h, timeout=20).status_code in (200, 204):
-                    break
-            msg = "Tenant/blueprint allowed sponsorless agent creation (HTTP 201); cleaned up test object."
-            print(f"  GAP: {msg}")
-            evidence["UC-02_sponsor_gate"] = {"passed": False, "verdict": "GAP", "http_status": r_neg.status_code, "message": msg}
-        else:
-            err_msg = (body_neg.get("error") or {}).get("message", "") if isinstance(body_neg, dict) else str(body_neg)
-            passed = r_neg.status_code == 400 and "sponsor" in err_msg.lower()
-            print(f"  {'PASS' if passed else 'FAIL'}: HTTP {r_neg.status_code} -> {err_msg}")
-            evidence["UC-02_sponsor_gate"] = {"passed": passed, "http_status": r_neg.status_code, "message": err_msg}
+    evidence["UC-02_sponsor_gate"] = run_sponsor_gate(bp_id, h)
+    evidence["UC-06_kill_switch"] = run_kill_switch(bp_id, args.sponsor_user_id, h)
 
-    # Test 2: UC-06 Sandbox Kill-Switch (Create -> Disable -> Verify -> Delete)
-    print("\n[Test 2: UC-06] Agent lifecycle kill-switch (create -> disable -> verify -> delete)...")
-    if not args.sponsor_user_id or not bp_id:
-        print("  SKIP: Pass --sponsor-user-id <entra-user-object-id> (with an existing blueprint) to run live kill-switch proof.")
-        evidence["UC-06_kill_switch"] = {"status": "SKIP"}
-    else:
-        sandbox_id = None
-        try:
-            r_cre = requests.post(
-                f"{BETA}/servicePrincipals/microsoft.graph.agentIdentity",
-                headers=h,
-                json={
-                    "displayName": "A365-PoV-Sandbox-KillSwitch",
-                    "agentIdentityBlueprintId": bp_id,
-                    "sponsors@odata.bind": [f"https://graph.microsoft.com/v1.0/users/{args.sponsor_user_id}"],
-                },
-                timeout=20,
-            )
-            if r_cre.status_code not in (200, 201):
-                raise RuntimeError(f"Sandbox create failed (HTTP {r_cre.status_code}): {r_cre.text[:300]}")
-            sandbox_id = r_cre.json()["id"]
-            print(f"  1/3 Created sandbox agent (id={sandbox_id})")
-            r_dis = None
-            for _ in range(6):
-                time.sleep(3)
-                r_dis = requests.patch(f"{BETA}/servicePrincipals/{sandbox_id}", headers=h, json={"accountEnabled": False}, timeout=20)
-                if r_dis.status_code < 300:
-                    break
-                if r_dis.status_code != 404:
-                    break
-            if r_dis is None or r_dis.status_code >= 300:
-                raise RuntimeError(f"Disable failed (HTTP {r_dis.status_code if r_dis else 0}): {r_dis.text[:300] if r_dis else ''}")
-            disabled_ok = False
-            acct_state = None
-            for _ in range(4):
-                time.sleep(3)
-                r_chk = requests.get(f"{BETA}/servicePrincipals/{sandbox_id}?$select=id,accountEnabled", headers=h, timeout=20)
-                if r_chk.ok:
-                    acct_state = r_chk.json().get("accountEnabled")
-                    if acct_state is False:
-                        disabled_ok = True
-                        break
-            print(f"  2/3 Disabled sandbox agent -> accountEnabled={acct_state} ({'PASS' if disabled_ok else 'FAIL'})")
-            evidence["UC-06_kill_switch"] = {"passed": disabled_ok, "sandbox_id": sandbox_id, "accountEnabled": acct_state}
-        finally:
-            if sandbox_id:
-                r_del = None
-                for _ in range(5):
-                    r_del = requests.delete(f"{BETA}/servicePrincipals/{sandbox_id}", headers=h, timeout=20)
-                    if r_del.status_code in (200, 204):
-                        break
-                    time.sleep(3)
-                print(f"  3/3 Deleted sandbox agent -> HTTP {r_del.status_code if r_del else 0}")
-
-    # Test 3: UC-11 / UC-16 Tagged OTLP Span + Defender KQL Query
-    print("\n[Test 3: UC-11/UC-16] Live OTel telemetry routing (Defender / Sentinel / Purview)...")
     otel_token = get_graph_token(OBSERVABILITY_SCOPE)
     oh = {"Authorization": f"Bearer {otel_token}", "Content-Type": "application/json", "Accept": "application/json"}
-    payload, trace_id, span_id = build_synthetic_otlp_payload(client_id, "A365-PoV-Active-Proof", None)
-    r_tr = requests.post(
-        f"{OBSERVABILITY_BASE}/tenants/{tenant_id}/otlp/agents/{client_id}/traces?api-version=1",
-        headers=oh,
-        json=payload,
-        timeout=25,
-    )
-    tr_body = r_tr.json() if r_tr.text else {}
-    verdict, sinks = interpret_trace_response(r_tr.status_code, tr_body)
-    print(f"  {verdict}")
-    print(f"  Trace ID: {trace_id} | Sinks: {', '.join(sinks)}")
-    evidence["UC-11_16_otel_proof"] = {"http_status": r_tr.status_code, "trace_id": trace_id, "span_id": span_id, "sinks": sinks, "verdict": verdict}
+    evidence["UC-11_16_otel_proof"] = run_otel_proof(tenant_id, client_id, oh)
 
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(evidence, f, indent=2)

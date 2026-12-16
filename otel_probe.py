@@ -11,8 +11,7 @@ import json
 import os
 import secrets
 import time
-import requests
-from graph_auth import get_graph_token, load_dotenv
+from graph_auth import get_graph_token, graph_request, load_dotenv
 
 OBSERVABILITY_SCOPE = "9b975845-388f-4429-889e-eab1ef63949c/.default"
 OBSERVABILITY_BASE = "https://agent365.svc.cloud.microsoft/observabilityService"
@@ -142,6 +141,66 @@ def interpret_trace_response(status: int, body: dict | str | None) -> tuple[str,
     return f"WARN (HTTP 200): No sinks reported status='sent'. Details: {notes}", notes
 
 
+def run_otel_probe(
+    tenant_id: str,
+    agent_id: str,
+    headers: dict[str, str],
+    *,
+    agent_name: str = "Agent365-Eval-Probe",
+    user_id: str | None = None,
+    eligibility_only: bool = False,
+) -> dict:
+    """Execute UC-11 eligibility check and optional synthetic OTLP trace probe via shared retry client."""
+    elig_url = f"{OBSERVABILITY_BASE}/tenants/{tenant_id}/eligibility?api-version=1"
+    elig_res = graph_request("GET", elig_url, headers, timeout=25)
+    elig_status = int(elig_res.get("status") or 0)
+    elig_body = elig_res.get("body")
+    if elig_body == {}:
+        elig_body = None
+
+    elig_verdict = interpret_eligibility(elig_status, elig_body)
+    print(f"[Step 1] Eligibility  -> HTTP {elig_status}")
+    print(f"         {elig_verdict}")
+
+    report: dict = {
+        "tenant_id": tenant_id,
+        "agent_id": agent_id,
+        "eligibility": {
+            "url": elig_url,
+            "status": elig_status,
+            "body": elig_body,
+            "verdict": elig_verdict,
+        },
+    }
+
+    if not eligibility_only:
+        payload, trace_id, span_id = build_synthetic_otlp_payload(agent_id, agent_name, user_id)
+        traces_url = f"{OBSERVABILITY_BASE}/tenants/{tenant_id}/otlp/agents/{agent_id}/traces?api-version=1"
+        tr_res = graph_request("POST", traces_url, headers, payload, timeout=25)
+        tr_status = int(tr_res.get("status") or 0)
+        tr_body = tr_res.get("body")
+        if tr_body == {}:
+            tr_body = None
+
+        tr_verdict, sink_notes = interpret_trace_response(tr_status, tr_body)
+        print(f"[Step 2] OTLP Traces  -> HTTP {tr_status} (traceId={trace_id}, spanId={span_id})")
+        if sink_notes:
+            print(f"         Sinks: {', '.join(sink_notes)}")
+        print(f"         {tr_verdict}")
+
+        report["otlp_trace_probe"] = {
+            "url": traces_url,
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "status": tr_status,
+            "body": tr_body,
+            "sinks": sink_notes,
+            "verdict": tr_verdict,
+        }
+
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Probe Agent 365 OpenTelemetry eligibility and OTLP/HTTP+JSON span routing (UC-11).")
     parser.add_argument("--agent-id", help="Agent appId in the OTLP URL (defaults to A365_CLIENT_ID)")
@@ -158,52 +217,14 @@ def main() -> None:
     token = get_graph_token(OBSERVABILITY_SCOPE)
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json"}
 
-    elig_url = f"{OBSERVABILITY_BASE}/tenants/{tenant_id}/eligibility?api-version=1"
-    elig_resp = requests.get(elig_url, headers=headers, timeout=25)
-    try:
-        elig_body = elig_resp.json() if elig_resp.text else None
-    except Exception:
-        elig_body = elig_resp.text[:400]
-
-    elig_verdict = interpret_eligibility(elig_resp.status_code, elig_body)
-    print(f"[Step 1] Eligibility  -> HTTP {elig_resp.status_code}")
-    print(f"         {elig_verdict}")
-
-    report: dict = {
-        "tenant_id": tenant_id,
-        "agent_id": agent_id,
-        "eligibility": {
-            "url": elig_url,
-            "status": elig_resp.status_code,
-            "body": elig_body,
-            "verdict": elig_verdict,
-        },
-    }
-
-    if not args.eligibility_only:
-        payload, trace_id, span_id = build_synthetic_otlp_payload(agent_id, args.agent_name, args.user_id)
-        traces_url = f"{OBSERVABILITY_BASE}/tenants/{tenant_id}/otlp/agents/{agent_id}/traces?api-version=1"
-        tr_resp = requests.post(traces_url, headers=headers, json=payload, timeout=25)
-        try:
-            tr_body = tr_resp.json() if tr_resp.text else None
-        except Exception:
-            tr_body = tr_resp.text[:400]
-
-        tr_verdict, sink_notes = interpret_trace_response(tr_resp.status_code, tr_body)
-        print(f"[Step 2] OTLP Traces  -> HTTP {tr_resp.status_code} (traceId={trace_id}, spanId={span_id})")
-        if sink_notes:
-            print(f"         Sinks: {', '.join(sink_notes)}")
-        print(f"         {tr_verdict}")
-
-        report["otlp_trace_probe"] = {
-            "url": traces_url,
-            "trace_id": trace_id,
-            "span_id": span_id,
-            "status": tr_resp.status_code,
-            "body": tr_body,
-            "sinks": sink_notes,
-            "verdict": tr_verdict,
-        }
+    report = run_otel_probe(
+        tenant_id,
+        agent_id,
+        headers,
+        agent_name=args.agent_name,
+        user_id=args.user_id,
+        eligibility_only=args.eligibility_only,
+    )
 
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
