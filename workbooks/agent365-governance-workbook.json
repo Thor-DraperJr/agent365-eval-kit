@@ -4,7 +4,7 @@
     {
       "type": 1,
       "content": {
-        "json": "# Microsoft Agent 365 \u2014 Governance & Observability Workbook\n\nDay-1 operational workbook for **Microsoft Agent 365** telemetry in **Defender Advanced Hunting / Microsoft Sentinel** (`AgentsInfo`, `CloudAppEvents`, `BehaviorInfo`, `AlertInfo`).\n\n> **Why deploy this first:** Default portal overview cards summarize aggregate counts only. This workbook immediately exposes platform sprawl, ownerless agents, MCP server bindings, per-agent tool/inference volume, real-time protection blocks, and AI threat alerts.\n>\n> **Prerequisite for `CloudAppEvents`:** Enable the **Microsoft 365 app connector** in Defender for Cloud Apps so Agent 365 OTel spans populate `CloudAppEvents`."
+        "json": "## Microsoft Agent 365 - Governance & Observability Workbook\nDay-1 operational workbook for Microsoft Agent 365 across **Entra ID / Global Secure Access** (`AADServicePrincipalSignInLogs`, `AuditLogs`, `NetworkAccessGenerativeAIInsights`) and **Microsoft Defender XDR** (`AgentsInfo`, `CloudAppEvents`, `BehaviorInfo`, `AlertInfo`).\n\n> **Why deploy this first:** Default portal overview cards summarize aggregate counts only. This workbook immediately exposes non-human/agent sign-ins, GSA Generative AI activity, Entra governance changes, platform sprawl, ownerless agents, MCP server bindings, per-agent tool/inference volume, real-time protection blocks, and AI threat alerts.\n>\n> **Data connectors:** Entra ID + Global Secure Access panels populate immediately once diagnostic settings stream to Sentinel. Defender XDR panels (`AgentsInfo`, `CloudAppEvents`, `BehaviorInfo`, `AlertInfo`) populate once the **Microsoft Defender XDR** Sentinel data connector and Defender for Cloud Apps **Microsoft 365** connector are enabled."
       },
       "name": "header-markdown"
     },
@@ -14,14 +14,14 @@
         "version": "KqlParameterItem/1.0",
         "parameters": [
           {
-            "id": "a365-param-timerange",
+            "id": "timerange-param",
             "version": "KqlParameterItem/1.0",
             "name": "TimeRange",
             "label": "Time range",
             "type": 4,
             "isRequired": true,
             "value": {
-              "durationMs": 604800000
+              "durationMs": 2592000000
             },
             "typeSettings": {
               "selectableValues": [
@@ -37,34 +37,74 @@
                 {
                   "durationMs": 2592000000
                 }
-              ],
-              "allowCustom": true
+              ]
             }
           },
           {
-            "id": "a365-param-agentid",
+            "id": "agent-filter-param",
             "version": "KqlParameterItem/1.0",
             "name": "AgentFilter",
-            "label": "Agent ID filter (optional)",
+            "label": "Agent ID or Name filter (optional)",
             "type": 1,
             "isRequired": false,
             "value": ""
           }
-        ],
-        "style": "pills",
-        "queryType": 0
+        ]
       },
-      "name": "parameters"
+      "name": "global-parameters"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AgentsInfo\n| summarize arg_max(Timestamp, *) by AgentId\n| summarize\n    TotalAgents = count(),\n    Platforms = dcount(Platform),\n    WithEntraAgentID = countif(isnotempty(EntraAgentID)),\n    OwnerlessAgents = countif(isnull(Owners) or array_length(Owners) == 0),\n    WithMcpServers = countif(isnotempty(McpServers) and array_length(McpServers) > 0)",
-        "size": 4,
-        "title": "Governance Posture Summary (AgentsInfo)",
+        "query": "AADServicePrincipalSignInLogs\n| where TimeGenerated {TimeRange}\n| where isempty('{AgentFilter}') or ServicePrincipalName has '{AgentFilter}' or ServicePrincipalId =~ '{AgentFilter}' or AppId =~ '{AgentFilter}'\n| summarize SignIns = count(), FailedSignIns = countif(tostring(ResultType) != '0'), DistinctResources = dcount(ResourceDisplayName), LastSeen = max(TimeGenerated) by ServicePrincipalName, AppId\n| order by SignIns desc\n| take 25",
+        "size": 0,
+        "title": "Non-Human & Agent Identity Sign-Ins (AADServicePrincipalSignInLogs)",
         "queryType": 0,
-        "visualization": "tiles"
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
+      },
+      "name": "sp-signins-table"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "NetworkAccessGenerativeAIInsights\n| where TimeGenerated {TimeRange}\n| summarize Events = count(), DistinctUsers = dcount(UserPrincipalName), LastSeen = max(TimeGenerated) by bin(TimeGenerated, 1d)\n| order by TimeGenerated asc",
+        "size": 1,
+        "title": "Global Secure Access - Generative AI Insights Over Time (NetworkAccessGenerativeAIInsights)",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "barchart"
+      },
+      "name": "gsa-genai-chart"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "AuditLogs\n| where TimeGenerated {TimeRange}\n| where OperationName has_any ('Conditional Access', 'Lifecycle', 'Agent', 'Application', 'Service principal', 'policy')\n| extend Actor = coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName), 'System')\n| project TimeGenerated, OperationName, Category, Result, Actor\n| order by TimeGenerated desc\n| take 30",
+        "size": 0,
+        "title": "Recent Entra Governance, Policy & Identity Changes (AuditLogs)",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
+      },
+      "name": "entra-governance-audit"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "AgentsInfo\n| summarize arg_max(TimeGenerated, *) by AgentId\n| extend HasEntraId = isnotempty(EntraAgentID), HasOwner = iff(isnull(Owners), false, array_length(Owners) > 0), HasMcp = iff(isnull(McpServers), false, array_length(McpServers) > 0)\n| summarize TotalAgents = dcount(AgentId), Platforms = dcount(Platform), WithEntraAgentID = countif(HasEntraId), OwnerlessAgents = countif(not(HasOwner)), WithMcpServers = countif(HasMcp)",
+        "size": 4,
+        "title": "Defender XDR - Governance Posture Summary (AgentsInfo)",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "tiles",
+        "tileSettings": {
+          "showBorder": true
+        }
       },
       "name": "posture-summary-tiles"
     },
@@ -72,10 +112,11 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AgentsInfo\n| summarize arg_max(Timestamp, *) by AgentId\n| summarize Agents = count() by Platform\n| order by Agents desc",
-        "size": 3,
-        "title": "Registered & Discovered Agents by Platform",
+        "query": "AgentsInfo\n| summarize arg_max(TimeGenerated, *) by AgentId\n| summarize Agents = dcount(AgentId) by Platform\n| order by Agents desc",
+        "size": 1,
+        "title": "Defender XDR - Registered & Discovered Agents by Platform (AgentsInfo)",
         "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
         "visualization": "barchart"
       },
       "name": "agents-by-platform"
@@ -84,10 +125,11 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let agentFilter = '{AgentFilter}';\nCloudAppEvents\n| where Timestamp {TimeRange}\n| where ActionType in ('InvokeAgent', 'InferenceCall', 'ExecuteToolBySDK', 'ExecuteToolByGateway', 'ExecuteToolByMCPServer')\n| extend Event = parse_json(tostring(RawEventData))\n| extend AgentId = coalesce(tostring(Event.AgentId), tostring(Event.TargetAgentId), tostring(Event.PlatformTargetAgentId))\n| where isempty(agentFilter) or AgentId == agentFilter\n| summarize Events = count() by bin(Timestamp, 1h), ActionType\n| order by Timestamp asc",
+        "query": "CloudAppEvents\n| where TimeGenerated {TimeRange}\n| where ActionType in ('InvokeAgent', 'InferenceCall', 'ExecuteToolBySDK', 'ExecuteToolByGateway', 'ExecuteToolByMCPServer')\n| extend Event = parse_json(tostring(RawEventData))\n| extend AgentId = coalesce(tostring(Event.AgentId), tostring(Event.TargetAgentId), tostring(Event.PlatformTargetAgentId))\n| where isempty('{AgentFilter}') or AgentId =~ '{AgentFilter}'\n| summarize Events = count() by bin(TimeGenerated, 1h), ActionType",
         "size": 0,
-        "title": "Agent Invocations, Tool Calls, and Inference Over Time (CloudAppEvents)",
+        "title": "Defender XDR - Agent Invocations, Tool Calls, and Inference Over Time (CloudAppEvents)",
         "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
         "visualization": "timechart"
       },
       "name": "activity-timechart"
@@ -96,65 +138,55 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let agentFilter = '{AgentFilter}';\nCloudAppEvents\n| where Timestamp {TimeRange}\n| where ActionType in ('InvokeAgent', 'InferenceCall', 'ExecuteToolBySDK', 'ExecuteToolByGateway', 'ExecuteToolByMCPServer')\n| extend Event = parse_json(tostring(RawEventData))\n| extend AgentId = coalesce(tostring(Event.AgentId), tostring(Event.TargetAgentId), tostring(Event.PlatformTargetAgentId))\n| extend AgentName = coalesce(tostring(Event.AgentName), tostring(Event.TargetAgentName), AgentId)\n| extend ToolName = tostring(Event.ToolName), TraceId = tostring(Event.TraceId)\n| where isempty(agentFilter) or AgentId == agentFilter\n| summarize Events = count(), DistinctTraces = dcount(TraceId), LastSeen = max(Timestamp) by AgentName, AgentId, ActionType, ToolName\n| order by Events desc\n| take 50",
+        "query": "CloudAppEvents\n| where TimeGenerated {TimeRange}\n| where ActionType in ('InvokeAgent', 'InferenceCall', 'ExecuteToolBySDK', 'ExecuteToolByGateway', 'ExecuteToolByMCPServer')\n| extend Event = parse_json(tostring(RawEventData))\n| extend AgentId = coalesce(tostring(Event.AgentId), tostring(Event.TargetAgentId), tostring(Event.PlatformTargetAgentId))\n| extend ToolName = tostring(Event.ToolName), TraceId = tostring(Event.TraceId)\n| where isempty('{AgentFilter}') or AgentId =~ '{AgentFilter}'\n| summarize Events = count(), DistinctTraces = dcount(TraceId), LastSeen = max(TimeGenerated) by AgentId, ActionType, ToolName\n| order by LastSeen desc\n| take 100",
         "size": 0,
-        "title": "Per-Agent Activity and MCP / SDK Tool Breakdown (CloudAppEvents)",
+        "title": "Defender XDR - Per-Agent Activity and MCP / SDK Tool Breakdown (CloudAppEvents)",
         "queryType": 0,
-        "visualization": "table",
-        "gridSettings": {
-          "filter": true
-        }
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
       },
-      "name": "agent-tool-breakdown"
+      "name": "per-agent-tool-breakdown"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AgentsInfo\n| summarize arg_max(Timestamp, *) by AgentId\n| extend OwnerCount = iff(isnull(Owners), 0, array_length(Owners))\n| extend McpCount = iff(isnull(McpServers), 0, array_length(McpServers))\n| project Timestamp, Name, Platform, EntraAgentID, EntraBlueprintID, LifecycleStatus, PublishedStatus, OwnerCount, McpCount\n| order by OwnerCount asc, Timestamp desc\n| take 100",
+        "query": "AgentsInfo\n| summarize arg_max(TimeGenerated, *) by AgentId\n| extend OwnerCount = iff(isnull(Owners), 0, array_length(Owners)), McpCount = iff(isnull(McpServers), 0, array_length(McpServers))\n| where isempty('{AgentFilter}') or AgentId =~ '{AgentFilter}' or EntraAgentID =~ '{AgentFilter}' or Name has '{AgentFilter}'\n| project Name, Platform, AgentId, EntraAgentID, EntraBlueprintID, LifecycleStatus, PublishedStatus, OwnerCount, McpCount, LastSeen = TimeGenerated\n| order by OwnerCount asc, Platform asc, Name asc\n| take 100",
         "size": 0,
-        "title": "AI Agent Inventory and Ownership Posture (AgentsInfo)",
+        "title": "Defender XDR - AI Agent Inventory and Ownership Posture (AgentsInfo)",
         "queryType": 0,
-        "visualization": "table",
-        "gridSettings": {
-          "filter": true
-        }
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
       },
-      "name": "agents-inventory"
+      "name": "agent-inventory-posture"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "BehaviorInfo\n| where Timestamp {TimeRange}\n| where ActionType has_any ('Agent', 'MCP', 'Tool', 'Prompt') or Categories has_any ('AI', 'Agent')\n| project Timestamp, BehaviorId, ActionType, Categories, ServiceSource, DetectionSource\n| order by Timestamp desc\n| take 50",
+        "query": "BehaviorInfo\n| where TimeGenerated {TimeRange}\n| where ActionType has_any ('Agent', 'MCP', 'Tool', 'AI') or Categories has 'AI'\n| project TimeGenerated, ActionType, Categories, ServiceSource, DetectionSource\n| order by TimeGenerated desc\n| take 50",
         "size": 0,
-        "title": "Real-Time Protection Audits and Blocks (BehaviorInfo)",
+        "title": "Defender XDR - Real-Time Protection Audits and Blocks (BehaviorInfo)",
         "queryType": 0,
-        "visualization": "table",
-        "gridSettings": {
-          "filter": true
-        }
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
       },
-      "name": "realtime-protection-behaviors"
+      "name": "rtp-blocks-table"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AlertInfo\n| where Timestamp {TimeRange}\n| where Title has_any ('Agent', 'AI', 'MCP', 'Prompt') or ServiceSource has 'AI'\n| project Timestamp, AlertId, Title, Severity, Category, ServiceSource, DetectionSource\n| order by Timestamp desc\n| take 50",
+        "query": "AlertInfo\n| where TimeGenerated {TimeRange}\n| where Title has_any ('AI', 'Agent', 'MCP', 'Copilot') or ServiceSource has 'AI'\n| project TimeGenerated, AlertId, Title, Severity, Category, ServiceSource, DetectionSource\n| order by TimeGenerated desc\n| take 50",
         "size": 0,
-        "title": "AI Agent Threat Alerts (AlertInfo)",
+        "title": "Defender XDR - AI Agent Threat Alerts (AlertInfo)",
         "queryType": 0,
-        "visualization": "table",
-        "gridSettings": {
-          "filter": true
-        }
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "visualization": "table"
       },
-      "name": "ai-agent-alerts"
+      "name": "ai-threat-alerts"
     }
   ],
-  "fallbackResourceIds": [
-    "Azure Monitor"
-  ],
-  "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
+  "isLocked": false,
+  "fallbackResourceIds": []
 }
