@@ -1,3 +1,4 @@
+from pathlib import Path
 #!/usr/bin/env python3
 """Offline unit tests for agent365-eval-kit (zero live tenant or network calls)."""
 from __future__ import annotations
@@ -481,7 +482,7 @@ class PovControlsTests(unittest.TestCase):
 
 class WorkbookTemplateTests(unittest.TestCase):
     def test_governance_workbook_json_is_valid_and_sanitized(self):
-        wb_path = pathlib.Path(__file__).resolve().parent / "workbooks" / "agent365-governance-workbook.json"
+        wb_path = Path(__file__).resolve().parent / "workbooks" / "agent365-governance-workbook.json"
         raw = wb_path.read_text(encoding="utf-8")
         data = json.loads(raw)
         self.assertEqual(data.get("version"), "Notebook/1.0")
