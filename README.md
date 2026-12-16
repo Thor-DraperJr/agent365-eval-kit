@@ -54,7 +54,9 @@ python3 bootstrap_app.py --delete
 After reviewing `a365-eval-report.html`, you can optionally grant write permissions to the same app and deploy starter governance policies in **Report-Only, Draft, or Disabled** mode so nothing disrupts production workloads:
 
 - **Agent Conditional Access**: `AI-CA01-HighRisk`, `AI-CA02-MedHighRisk` (`Report-Only`)
-- **Sponsor Lifecycle Workflows**: `AI-LW01-SponsorLeaver`, `AI-LW02-SponsorMover` (`Draft / Disabled`)
+- **Baseline Agent Lifecycle Workflows** (`Draft / Disabled` — expected baseline for both accountability roles):
+  - **Sponsor Lifecycle Workflows**: `AI-LW01-SponsorLeaver`, `AI-LW02-SponsorMover` (Entra built-in sponsorship transfer and manager/cosponsor notification tasks)
+  - **Owner Lifecycle Workflows**: `AI-LW03-OwnerLeaver` (7 days pre-departure manager handoff notice), `AI-LW04-OwnerMover` (department-change manager reconfirmation notice; Entra does not yet ship native automatic owner-transfer tasks, so manager handoff notifications establish the baseline expectation for technical ownership continuity)
 - **JIT Agent Access Packages**: `AI-Agents` catalog with `AI-AP01-Std-90d` and `AI-AP02-JIT-24h` (`Approval required, unassigned`)
 - **GSA MCP Firewall**: `AI-MCP01-Policy`, `AI-TLS01-MCP`, `AI-GSA01-MCP` (`Allow default, profile disabled`)
 
