@@ -346,6 +346,36 @@ class DeployBaselinePoliciesTests(unittest.TestCase):
         self.assertEqual(owner_leaver["tasks"][0]["taskDefinitionId"], "52853a3e-f4e5-4eb8-bb24-1ac09a1da935")
         self.assertEqual(owner_mover["tasks"][0]["taskDefinitionId"], "aab41899-9972-422a-9d97-f626014578b7")
 
+    def test_deploy_lifecycle_workflows_scopes_owner_workflows_to_group_id(self):
+        created: list[dict] = []
+
+        def fake_req(method, url, headers, body=None):
+            if method == "POST":
+                created.append(body)
+                return 201, {"id": f"id-{len(created)}"}
+            return 200, {"value": []}
+
+        with (
+            mock.patch.object(deploy_baseline_policies, "find_by_name", return_value=[]),
+            mock.patch.object(deploy_baseline_policies, "req", side_effect=fake_req),
+        ):
+            deploy_baseline_policies.deploy_lifecycle_workflows(
+                {}, "AI-Pilot", apply=True, owner_group_id="11111111-2222-3333-4444-555555555555"
+            )
+
+        self.assertEqual(
+            created[0]["executionConditions"]["scope"]["rule"],
+            "department eq 'AI-Pilot'",
+        )
+        self.assertEqual(
+            created[2]["executionConditions"]["scope"]["rule"],
+            "memberOf/any(g:g/id eq '11111111-2222-3333-4444-555555555555')",
+        )
+        self.assertEqual(
+            created[3]["executionConditions"]["scope"]["rule"],
+            "memberOf/any(g:g/id eq '11111111-2222-3333-4444-555555555555')",
+        )
+
     def test_req_delegates_to_shared_graph_request(self):
         with mock.patch.object(
             deploy_baseline_policies,

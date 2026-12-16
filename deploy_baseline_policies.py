@@ -23,6 +23,7 @@ Microsoft Learn references:
 Dry-run by default; pass --apply to deploy, or --delete to remove all A365-PoV objects cleanly.
 """
 import argparse
+import os
 import shutil
 import subprocess
 import time
@@ -76,13 +77,13 @@ def auto_detect_approver_id(headers: dict) -> str | None:
     return None
 
 
-def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | None = None, pilot_targets: list[str] | None = None, pilot_department: str = "AI-Pilot") -> None:
+def deploy_templates(headers: dict, apply: bool = True, approver_user_id: str | None = None, pilot_targets: list[str] | None = None, pilot_department: str = "AI-Pilot", owner_group_id: str | None = None) -> None:
     targets = pilot_targets or ["All"]
     approver = approver_user_id or (auto_detect_approver_id(headers) if apply else None)
     try:
         deploy_ca_policy(headers, CA_HIGH_NAME, "high", ["All"], apply=apply)
         deploy_ca_policy(headers, CA_MED_NAME, "high,medium", targets, apply=apply)
-        deploy_lifecycle_workflows(headers, pilot_department, apply=apply)
+        deploy_lifecycle_workflows(headers, pilot_department, apply=apply, owner_group_id=owner_group_id)
         deploy_access_packages(headers, approver, apply=apply)
         deploy_gsa_mcp_templates(headers, apply=apply)
     except RuntimeError as exc:
@@ -131,11 +132,17 @@ def deploy_ca_policy(headers: dict, name: str, risk_levels: str, agent_targets: 
     print(f"[CREATE] CA Policy (report-only): {name} (id={data.get('id')})")
 
 
-def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> None:
+def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool, owner_group_id: str | None = None) -> None:
+    dept_rule = f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'"
+    owner_rule = (
+        f"memberOf/any(g:g/id eq '{owner_group_id.strip().replace(chr(39), chr(39)*2)}')"
+        if owner_group_id and owner_group_id.strip()
+        else dept_rule
+    )
     workflows = [
         {
             "displayName": LW_LEAVER_NAME,
-            "description": "PoV template: when an agent sponsor leaves, transfer sponsorships to manager and notify manager + cosponsors.",
+            "description": "Entra ID Governance (human-user scope, not Agent 365 standalone): when a human agent sponsor leaves, native Entra tasks transfer their agent sponsorships to their manager and notify manager and cosponsors.",
             "category": "leaver",
             "isEnabled": False,
             "isSchedulingEnabled": False,
@@ -186,7 +193,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
         },
         {
             "displayName": LW_MOVER_NAME,
-            "description": "PoV template: when an agent sponsor changes department, notify manager and cosponsors to reconfirm accountability.",
+            "description": "Entra ID Governance (human-user scope, not Agent 365 standalone): when a human agent sponsor changes department, native Entra tasks notify their manager and cosponsors to reconfirm agent accountability.",
             "category": "mover",
             "isEnabled": False,
             "isSchedulingEnabled": False,
@@ -226,7 +233,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
         },
         {
             "displayName": LW_OWNER_LEAVER_NAME,
-            "description": "PoV template: 7 days before an agent technical owner leaves, notify their manager to reassign agent ownership in Entra or My Account.",
+            "description": "Entra ID Governance (human-user scope, not Agent 365 standalone): 7 days before a human user leaves, notify their manager to reassign technical ownership of any Entra Agent Identities in My Account or Entra. Scope via --owner-group-id to limit to actual agent owners.",
             "category": "leaver",
             "isEnabled": False,
             "isSchedulingEnabled": False,
@@ -234,7 +241,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
                 "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
                 "scope": {
                     "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
-                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
+                    "rule": owner_rule,
                 },
                 "trigger": {
                     "@odata.type": "#microsoft.graph.identityGovernance.timeBasedAttributeTrigger",
@@ -275,7 +282,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
         },
         {
             "displayName": LW_OWNER_MOVER_NAME,
-            "description": "PoV template: when an agent technical owner changes department, notify their manager to confirm or reassign technical agent ownership.",
+            "description": "Entra ID Governance (human-user scope, not Agent 365 standalone): when a human user changes department, notify their manager to confirm or reassign technical ownership of any Entra Agent Identities. Scope via --owner-group-id to limit to actual agent owners.",
             "category": "mover",
             "isEnabled": False,
             "isSchedulingEnabled": False,
@@ -283,7 +290,7 @@ def deploy_lifecycle_workflows(headers: dict, pilot_dept: str, apply: bool) -> N
                 "@odata.type": "#microsoft.graph.identityGovernance.triggerAndScopeBasedConditions",
                 "scope": {
                     "@odata.type": "#microsoft.graph.identityGovernance.ruleBasedSubjectSet",
-                    "rule": f"department eq '{pilot_dept.replace(chr(39), chr(39)*2)}'",
+                    "rule": owner_rule,
                 },
                 "trigger": {
                     "@odata.type": "#microsoft.graph.identityGovernance.attributeChangeTrigger",
@@ -618,6 +625,7 @@ def main() -> None:
     parser.add_argument("--unassign-agent", help="Remove a pilot agentIdentity object ID from AI-AP01-Std-90d and verify removed")
     parser.add_argument("--pilot-agent-ids", help="Comma-separated pilot agentIdentity object IDs for CA-02 (defaults to All)")
     parser.add_argument("--pilot-department", default="AI-Pilot", help="Department scope filter for starter Lifecycle Workflows")
+    parser.add_argument("--owner-group-id", default=os.environ.get("A365_OWNER_GROUP_ID", ""), help="Optional Entra security group object ID to scope AI-LW03/AI-LW04 owner workflows (overrides --pilot-department for owner workflows)")
     parser.add_argument("--approver-user-id", help="Optional Entra User Object ID to also create requestable Assignment Policies on both Access Packages")
     args = parser.parse_args()
 
@@ -641,6 +649,7 @@ def main() -> None:
         approver_user_id=args.approver_user_id,
         pilot_targets=pilot_targets,
         pilot_department=args.pilot_department,
+        owner_group_id=args.owner_group_id or None,
     )
 
     if not args.apply:
