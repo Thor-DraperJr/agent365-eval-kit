@@ -11,6 +11,7 @@ import eval_a365
 import graph_auth
 import otel_probe
 import pov_controls
+import report_html
 
 
 class _FakeResponse:
@@ -233,6 +234,63 @@ class EvalA365Tests(unittest.TestCase):
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["id"], "wf-1")
         self.assertEqual(matched[0]["matchedAgentTaskIds"], ["b8f4c3d5-9e7a-4b1c-8f2d-6a5e8b9c7f4a"])
+
+    def test_audit_agents_separates_owner_and_sponsor_errors_in_scorecard(self):
+        agents = [
+            {"id": "a1", "displayName": "Agent One"},
+            {"id": "a2", "displayName": "Agent Two"},
+        ]
+        batch_responses = {
+            "o0": {"status": 403, "body": {"error": "forbidden"}},
+            "s0": {"status": 200, "body": {"value": [{"id": "u1"}]}},
+            "r0": {"status": 200, "body": {"value": []}},
+            "o1": {"status": 200, "body": {"value": []}},
+            "s1": {"status": 200, "body": {"value": [{"id": "grp-1", "@odata.type": "#microsoft.graph.group"}]}},
+            "r1": {"status": 200, "body": {"value": []}},
+        }
+        with mock.patch.object(eval_a365, "get_graph_role_name_map", return_value=(200, {})), \
+             mock.patch.object(eval_a365, "graph_batch", return_value=batch_responses):
+            audit = eval_a365.audit_agents(agents, {})
+
+        self.assertEqual(audit["owner_errors"], 1)
+        self.assertEqual(audit["sponsor_errors"], 0)
+        self.assertEqual(audit["missing_owner_count"], 1)
+        self.assertEqual(audit["missing_sponsor_count"], 0)
+        self.assertEqual(audit["group_cosponsor_count"], 1)
+
+        report = {
+            "UC-01_agentIdentities": {"status": 200, "body": {"value": agents}},
+            "UC-01_agentBlueprints": {"status": 200, "body": {"value": []}},
+            "agentRiskAudit": audit,
+        }
+        rows = {r[0]: r for r in eval_a365.build_scorecard_rows(report)}
+        self.assertEqual(rows["UC-02"][2], "PASS")
+        self.assertEqual(rows["UC-09"][2], "NO PERMISSION")
+        self.assertIn("HTTP 403", rows["UC-09"][3])
+
+
+class ReportHtmlTests(unittest.TestCase):
+    def test_render_html_reflects_enforced_agent_ca_and_escapes_tenant_metadata(self):
+        report = {
+            "UC-01_agentIdentities": {"status": 200, "body": {"value": []}},
+            "UC-01_agentBlueprints": {"status": 200, "body": {"value": []}},
+            "UC-04_agentsInfoRisks": {"status": 200, "body": {"results": [{"RiskTitle": "Dormant agent", "Count": None}]}},
+            "agentRiskAudit": {"total": 1, "missing_owner_count": 0, "missing_sponsor_count": 0, "group_cosponsor_count": 1},
+            "agentCaCoverage": {
+                "total_ca_policies": 2,
+                "agent_ca_policies": 2,
+                "agent_ca_enforced": 2,
+                "agent_ca_report_only": 0,
+                "names": ["AI-CA01-HighRisk", "AI-CA02-MedHighRisk"],
+            },
+            "caReportOnlySummary": {"signInsSampled": 10, "totalWouldBlock": 0, "policies": []},
+        }
+        rows = [("UC-03", "Agent Conditional Access", "PASS", "2 agent CA policies (2 enforced, 0 report-only)")]
+        html_out = report_html.render_html("<script>x</script>", "2026-12-16T13:30:00Z", report, rows, eval_a365.UC_WHY)
+        self.assertIn("<td class=\"muted\">Enforced</td>", html_out)
+        self.assertIn("2 ENFORCED", html_out)
+        self.assertNotIn("<script>x</script>", html_out)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", html_out)
 
 
 class DeployBaselinePoliciesTests(unittest.TestCase):

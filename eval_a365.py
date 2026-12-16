@@ -18,7 +18,6 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import requests
 from graph_auth import AGENT_SPONSOR_TASK_IDS, classify_origin, get_graph_token, graph_batch, graph_get_all, graph_request, load_dotenv
 from report_html import render_html
 from otel_probe import (
@@ -71,7 +70,8 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
     group_cosponsor_count = 0
     high_risk_agents: list[dict] = []
     by_origin: dict[str, int] = {}
-    errors = 0
+    owner_errors = 0
+    sponsor_errors = 0
     owner_err_status = 0
     sponsor_err_status = 0
     role_err_status = 0 if role_map_status == 200 else role_map_status
@@ -109,15 +109,18 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
         name = a.get("displayName") or aid or "unknown"
         r_own = batch_res.get(f"o{idx}", {"status": 0, "body": "Missing"})
         r_spn = batch_res.get(f"s{idx}", {"status": 0, "body": "Missing"})
-        if r_own["status"] != 200 or r_spn["status"] != 200:
-            errors += 1
-            if r_own["status"] != 200 and not owner_err_status:
+        if r_own["status"] != 200:
+            owner_errors += 1
+            if not owner_err_status:
                 owner_err_status = int(r_own["status"])
-            if r_spn["status"] != 200 and not sponsor_err_status:
+        elif not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
+            missing_owner.append(name)
+
+        if r_spn["status"] != 200:
+            sponsor_errors += 1
+            if not sponsor_err_status:
                 sponsor_err_status = int(r_spn["status"])
         else:
-            if not (isinstance(r_own["body"], dict) and r_own["body"].get("value")):
-                missing_owner.append(name)
             spn_vals = r_spn["body"].get("value", []) if isinstance(r_spn["body"], dict) else []
             if not spn_vals:
                 missing_sponsor.append(name)
@@ -145,7 +148,9 @@ def audit_agents(agents: list[dict], headers: dict) -> dict:
         "missing_owner_sample": missing_owner[:5],
         "missing_sponsor_sample": missing_sponsor[:5],
         "high_risk_agents": high_risk_agents,
-        "errors": errors,
+        "errors": owner_errors + sponsor_errors,
+        "owner_errors": owner_errors,
+        "sponsor_errors": sponsor_errors,
         "owner_err_status": owner_err_status,
         "sponsor_err_status": sponsor_err_status,
         "role_err_status": role_err_status,
@@ -242,7 +247,8 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         rows.append(("UC-01", "Discover agent sprawl & risk", v1, m1))
 
     # UC-02: Mandatory human sponsor governance
-    if audit.get("errors", 0) == 0 and st("UC-01_agentIdentities") == 200:
+    sponsor_errs = audit.get("sponsor_errors", audit.get("errors", 0))
+    if sponsor_errs == 0 and st("UC-01_agentIdentities") == 200:
         tot = audit.get("total", 0)
         ms = audit.get("missing_sponsor_count", 0)
         if ms == 0:
@@ -250,7 +256,7 @@ def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
         else:
             rows.append(("UC-02", "Mandatory human sponsor", "GAP", f"{ms}/{tot} agents missing sponsor (run bulk_assign_owners.py)"))
     else:
-        c2 = int(audit.get("sponsor_err_status") or 0) or st("UC-01_agentIdentities")
+        c2 = int(audit.get("sponsor_err_status") or 0) or int(audit.get("owner_err_status") or 0) or st("UC-01_agentIdentities")
         v2, m2 = perm_or_fail(c2, "AgentIdentity.Read.All")
         rows.append(("UC-02", "Mandatory human sponsor", v2, m2))
 
