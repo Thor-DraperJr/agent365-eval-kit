@@ -479,5 +479,20 @@ class PovControlsTests(unittest.TestCase):
         self.assertTrue(res["verdict"].startswith("FAIL"))
 
 
+class WorkbookTemplateTests(unittest.TestCase):
+    def test_governance_workbook_json_is_valid_and_sanitized(self):
+        wb_path = pathlib.Path(__file__).resolve().parent / "workbooks" / "agent365-governance-workbook.json"
+        raw = wb_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        self.assertEqual(data.get("version"), "Notebook/1.0")
+        kql_items = [i for i in data.get("items", []) if i.get("type") == 3]
+        self.assertGreaterEqual(len(kql_items), 6)
+        combined_kql = "\n".join(i["content"]["query"] for i in kql_items)
+        for table in ("AgentsInfo", "CloudAppEvents", "BehaviorInfo", "AlertInfo"):
+            self.assertIn(table, combined_kql)
+        self.assertNotIn("onmicrosoft.com", raw.lower())
+        self.assertNotIn("subscriptions/", raw.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

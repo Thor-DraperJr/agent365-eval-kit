@@ -116,3 +116,14 @@ python3 deploy_baseline_policies.py --delete
 
 Full `UC-01` through `UC-20` engineering walkthrough and live proof examples:
 https://thordraperjr.com/tech/proving-agent-365-use-cases-programmatically/
+
+## Day-1 Governance & Observability Workbook (`workbooks/agent365-governance-workbook.json`)
+
+Default Microsoft 365 Admin Center and Defender overview cards only summarize aggregate counts. Deploying the included sanitized Azure Monitor / Microsoft Sentinel Workbook (`workbooks/agent365-governance-workbook.json`) gives security analysts immediate Day-1 operational visibility across all four official Agent 365 hunting tables:
+
+- **Governance Posture Summary (`AgentsInfo`)**: total agents, platform sprawl, Entra Agent ID binding coverage, ownerless agents (`array_length(Owners) == 0`), and MCP server bindings.
+- **Cross-Platform Inventory (`AgentsInfo`)**: Copilot Studio, custom code-first agents, Agent Tooling Gateway MCP servers, and endpoint-discovered `LocalAgents` in one filterable table.
+- **Per-Agent Runs, Tool Calls, and Inference (`CloudAppEvents`)**: timechart and per-agent breakdown of `InvokeAgent`, `InferenceCall`, `ExecuteToolBySDK`, `ExecuteToolByGateway`, and `ExecuteToolByMCPServer` spans (requires the Defender for Cloud Apps Microsoft 365 app connector).
+- **Real-Time Protection & Threat Alerts (`BehaviorInfo`, `AlertInfo`)**: audited/blocked MCP tool calls and near-real-time AI agent threat alerts.
+
+**One-click import:** Open Microsoft Sentinel -> **Workbooks -> + Add workbook -> Advanced Editor (`</>`) -> Gallery Template**, paste `workbooks/agent365-governance-workbook.json`, click **Apply**, and save.
