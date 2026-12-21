@@ -102,6 +102,10 @@ python3 deploy_baseline_policies.py --delete
 
 ---
 
+## Defender published-agent controls
+
+The report separately shows instruction coverage by platform and MCP-connected agents with known, explicitly empty, or unknown guardrail metadata. An absent field is not proof of an absent control; neither guardrails nor MCP counts prove a human approval gate. See [Microsoft risk indicators and recommendations](https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-risk-indicators-recommendations) and [the best-practices and PoV coverage matrix](docs/best-practices.md).
+
 ## Day-1 Governance & Observability Workbook
 
 Default Microsoft 365 Admin Center and Defender overview cards only summarize aggregate counts. Deploying the included sanitized Azure Monitor / Microsoft Sentinel Workbook (`workbooks/agent365-governance-workbook.json`) gives security analysts immediate Day-1 visibility across Entra ID, Global Secure Access, and all four official Agent 365 Defender hunting tables:

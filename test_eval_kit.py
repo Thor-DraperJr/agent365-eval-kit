@@ -180,6 +180,32 @@ class BulkAssignOwnersTests(unittest.TestCase):
 
 
 class EvalA365Tests(unittest.TestCase):
+    def test_defender_published_agent_and_mcp_control_coverage(self):
+        report = {
+            "UC-04_agentsInfoInstructionCoverage": {"status": 200, "body": {"results": [{"Platform": "Other", "Published": 12, "WithInstructions": 9, "MissingInstructions": 3, "WithEntra": 1}]}},
+            "UC-04_agentsInfoMcpCoverage": {"status": 200, "body": {"results": [{"Name": "A", "Platform": "Copilot Studio", "MCPCount": 1, "GuardrailsKnown": 0, "GuardrailCount": {}}, {"Name": "B", "MCPCount": 2, "GuardrailsKnown": 1, "GuardrailCount": 0}, {"Name": "C", "MCPCount": 1, "GuardrailsKnown": True, "GuardrailCount": 3}]}},
+        }
+        coverage = eval_a365.agent_control_coverage(report)
+        self.assertEqual((coverage['mcpAgents'], coverage['guardrailsUnknown'], coverage['guardrailsEmpty'], coverage['guardrailsPresent']), (3, 1, 1, 1))
+        self.assertEqual(coverage['platforms'][0]['missingInstructions'], 3)
+        self.assertFalse(coverage['mcpTruncated'])
+        report['UC-04_agentsInfoMcpCoverage']['body']['results'] = [dict(report['UC-04_agentsInfoMcpCoverage']['body']['results'][0]) for _ in range(100)]
+        capped = eval_a365.agent_control_coverage(report)
+        self.assertTrue(capped['mcpTruncated'])
+        report['UC-04_agentsInfoMcpCoverage']['body']['results'] = [dict(report['UC-04_agentsInfoMcpCoverage']['body']['results'][0]) for _ in range(3)]
+        self.assertIsNone(coverage['agents'][0]['guardrailCount'])
+        self.assertEqual(coverage['agents'][1]['guardrailCount'], 0)
+        report['agentControlCoverage'] = coverage
+        html = report_html.render_html('tenant', 'now', report, [], {})
+        self.assertIn('Published Agent Instructions and MCP Guardrails', html)
+        self.assertIn('human-in-the-loop', html)
+        self.assertIn('Unknown', html)
+        markdown = eval_a365.render_markdown('tenant', 'now', report, [])
+        self.assertIn('guardrails explicitly empty: 1', markdown)
+        self.assertIn('unknown: 1', markdown)
+        report['UC-04_agentsInfoMcpCoverage'] = {'status': 403, 'body': {}}
+        self.assertEqual(eval_a365.agent_control_coverage(report)['mcpStatus'], 403)
+
     def test_analyze_agent_ca_coverage(self):
         policies = [
             {
