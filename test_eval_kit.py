@@ -80,6 +80,75 @@ class GraphAuthTests(unittest.TestCase):
         self.assertEqual(res["r2"]["status"], 200)
         sleep_mock.assert_called_once_with(1)
 
+    def test_graph_get_all_preserves_items_on_invalid_later_page(self):
+        for invalid in ({"error": "unexpected"}, {"value": None}, ["unexpected"]):
+            with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", side_effect=[
+                {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": "https://graph.microsoft.com/page2"}},
+                {"status": 200, "body": invalid},
+            ]) as req_mock:
+                res = graph_auth.graph_get_all("https://graph.microsoft.com/page1", {}, max_pages=3)
+            self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True, "last_error_status": 200}})
+            self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_preserves_initial_invalid_shape(self):
+        for invalid in ({"error": "unexpected"}, {"value": None}, ["unexpected"]):
+            with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": invalid}):
+                self.assertEqual(graph_auth.graph_get_all("https://graph.microsoft.com/page1", {}), {"status": 200, "body": invalid})
+
+    def test_graph_get_all_detects_repeated_next_link_without_extra_request(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        responses = [
+            {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}},
+            {"status": 200, "body": {"value": [{"id": "a2"}], "@odata.nextLink": url}},
+        ]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=responses) as req_mock:
+            res = graph_auth.graph_get_all(url, {}, max_pages=10)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}, {"id": "a2"}], "truncated": True}})
+        self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_keeps_page_cap_and_later_http_error(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        first = {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}}
+        with mock.patch.object(graph_auth, "graph_request", return_value=first) as req_mock:
+            res = graph_auth.graph_get_all(url, {}, max_pages=1)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True}})
+        self.assertEqual(req_mock.call_count, 1)
+        with mock.patch.object(graph_auth, "graph_request", side_effect=[first, {"status": 403, "body": {"error": "forbidden"}}]):
+            res = graph_auth.graph_get_all(url, {}, max_pages=3)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True, "last_error_status": 403}})
+
+    def test_graph_get_all_rejects_non_string_next_link_without_extra_request(self):
+        url = "https://graph.microsoft.com/page1"
+        with mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": ["bad"]}}) as req_mock:
+            res = graph_auth.graph_get_all(url, {}, max_pages=3)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True, "last_error_status": 200}})
+        self.assertEqual(req_mock.call_count, 1)
+
+    def test_graph_get_all_rejects_falsy_non_string_links_after_successful_pages(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        for invalid in ([], {}, False, 0):
+            with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", side_effect=[
+                {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}},
+                {"status": 200, "body": {"value": [{"id": "a2"}], "@odata.nextLink": invalid}},
+            ]) as req_mock:
+                res = graph_auth.graph_get_all(url, {}, max_pages=10)
+            self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}, {"id": "a2"}], "truncated": True, "last_error_status": 200}})
+            self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_returns_complete_collections_without_truncation(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        for final_link in ({}, {"@odata.nextLink": None}):
+            with self.subTest(final_link=final_link), mock.patch.object(graph_auth, "graph_request", side_effect=[
+                {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}},
+                {"status": 200, "body": {"value": [], **final_link}},
+            ]):
+                res = graph_auth.graph_get_all(url, {}, max_pages=10)
+            self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}]}})
+
     def test_classify_origin_maps_platforms(self):
         self.assertEqual(graph_auth.classify_origin({"displayName": "HR Copilot Studio Bot"}), "Copilot Studio")
         self.assertEqual(graph_auth.classify_origin({"displayName": "SOC", "tags": ["SecurityCopilot"]}), "Security Copilot")

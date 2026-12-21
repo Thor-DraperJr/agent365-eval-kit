@@ -166,34 +166,44 @@ def graph_get_all(
     timeout: int = 30,
     max_pages: int = 100,
 ) -> dict:
-    """Follow @odata.nextLink pagination up to max_pages, preserving non-200 error status."""
+    """Follow @odata.nextLink; mark page caps, repeated links and later malformed pages as truncated."""
     items: list = []
     next_url: str | None = url
+    seen: set[str] = set()
     pages = 0
     truncated = False
+    last_error_status = 0
     while next_url:
-        if pages >= max_pages:
+        if pages >= max_pages or next_url in seen:
             truncated = True
             break
+        seen.add(next_url)
         res = graph_request("GET", next_url, headers, timeout=timeout)
         if res["status"] != 200:
             if pages == 0:
                 return res
             truncated = True
+            last_error_status = res["status"]
             break
         body = res.get("body")
-        if not isinstance(body, dict):
-            return res
-        val = body.get("value")
-        if isinstance(val, list):
-            items.extend(val)
-        else:
-            return res
+        if not isinstance(body, dict) or not isinstance(body.get("value"), list):
+            if pages == 0:
+                return res
+            truncated = True
+            last_error_status = res["status"]
+            break
+        items.extend(body["value"])
         next_url = body.get("@odata.nextLink")
+        if next_url is not None and not isinstance(next_url, str):
+            truncated = True
+            last_error_status = res["status"]
+            break
         pages += 1
     out: dict = {"value": items}
     if truncated:
         out["truncated"] = True
+        if last_error_status:
+            out["last_error_status"] = last_error_status
     return {"status": 200, "body": out}
 
 
