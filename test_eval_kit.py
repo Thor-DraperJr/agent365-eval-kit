@@ -206,6 +206,32 @@ class EvalA365Tests(unittest.TestCase):
         report['UC-04_agentsInfoMcpCoverage'] = {'status': 403, 'body': {}}
         self.assertEqual(eval_a365.agent_control_coverage(report)['mcpStatus'], 403)
 
+    def test_agent_ca_what_if_simulates_risks_without_policy_writes(self):
+        calls = []
+        def fake_call(method, url, headers, body):
+            calls.append((method, url, body))
+            risk = body['signInConditions']['agentIdRiskLevel']
+            if risk == 'medium':
+                return {'status': 403, 'body': {'error': {'code': 'Authorization_RequestDenied'}}}
+            return {'status': 200, 'body': {'value': [
+                {'id': 'ca', 'displayName': 'Agent policy', 'policyApplies': risk == 'high', 'analysisReasons': 'notSet' if risk == 'high' else 'agentIdRisk', 'state': 'enabledForReportingButNotEnforced', 'grantControls': {'builtInControls': ['block']}},
+                {'id': 'other', 'displayName': 'Unrelated', 'policyApplies': True},
+            ]}}
+        with mock.patch.object(eval_a365, 'call', side_effect=fake_call):
+            result = eval_a365.agent_ca_what_if('agent-sp', 'resource-app', {}, {'ca'})
+        self.assertEqual([c[2]['signInConditions']['agentIdRiskLevel'] for c in calls], ['none', 'medium', 'high'])
+        for method, url, body in calls:
+            self.assertEqual((method, url), ('POST', 'https://graph.microsoft.com/beta/identity/conditionalAccess/evaluate'))
+            self.assertEqual(body['signInIdentity'], {'@odata.type': '#microsoft.graph.agentSignIn', 'agentServicePrincipalId': 'agent-sp'})
+            self.assertEqual(body['signInContext']['includeApplications'], ['resource-app'])
+        self.assertFalse(result['scenarios']['none']['policies'][0]['applies'])
+        self.assertTrue(result['scenarios']['high']['policies'][0]['applies'])
+        self.assertEqual(result['scenarios']['medium']['status'], 403)
+        self.assertEqual(len(result['scenarios']['high']['policies']), 1)
+        report = {'agentCaWhatIf': result}
+        self.assertIn('Conditional Access What If', eval_a365.render_markdown('tenant', 'now', report, []))
+        self.assertIn('Conditional Access What If', report_html.render_html('tenant', 'now', report, [], {}))
+
     def test_analyze_agent_ca_coverage(self):
         policies = [
             {

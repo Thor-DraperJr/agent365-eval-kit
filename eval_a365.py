@@ -242,7 +242,7 @@ def analyze_agent_ca_coverage(ca_policies: list[dict]) -> dict:
         agent_sps = ca_apps.get("includeAgentIdServicePrincipals") or []
         has_agent_risk = bool(cond.get("agentIdRiskLevels"))
         if agent_sps or has_agent_risk:
-            agent_policies.append({"displayName": p.get("displayName"), "state": p.get("state")})
+            agent_policies.append({"id": p.get("id"), "displayName": p.get("displayName"), "state": p.get("state")})
     enforced = sum(1 for x in agent_policies if x["state"] == "enabled")
     report_only = sum(1 for x in agent_policies if x["state"] == "enabledForReportingButNotEnforced")
     return {
@@ -253,6 +253,31 @@ def analyze_agent_ca_coverage(ca_policies: list[dict]) -> dict:
         "names": [x["displayName"] for x in agent_policies],
         "policies": agent_policies,
     }
+
+
+def agent_ca_what_if(agent_service_principal_id: str, resource_app_id: str, headers: dict, policy_ids: set[str]) -> dict:
+    """Simulate agent risk without signing in or changing any policy; beta Graph preview."""
+    result = {"agentServicePrincipalId": agent_service_principal_id, "resourceAppId": resource_app_id, "scenarios": {}}
+    for risk in ("none", "medium", "high"):
+        payload = {
+            "signInIdentity": {"@odata.type": "#microsoft.graph.agentSignIn", "agentServicePrincipalId": agent_service_principal_id},
+            "signInContext": {"@odata.type": "#microsoft.graph.applicationContext", "includeApplications": [resource_app_id]},
+            "signInConditions": {"agentIdRiskLevel": risk, "clientAppType": "all", "devicePlatform": "all"},
+            "appliedPoliciesOnly": False,
+        }
+        response = call("POST", "https://graph.microsoft.com/beta/identity/conditionalAccess/evaluate", headers, payload)
+        body = response.get("body")
+        values = body.get("value", []) if isinstance(body, dict) and isinstance(body.get("value"), list) else []
+        policies = []
+        for row in values:
+            if not isinstance(row, dict) or row.get("id") not in policy_ids:
+                continue
+            grants = row.get("grantControls") or {}
+            policies.append({"id": row.get("id"), "name": row.get("displayName"), "applies": row.get("policyApplies"), "reason": row.get("analysisReasons"), "state": row.get("state"), "grantControls": grants.get("builtInControls", [])})
+        result["scenarios"][risk] = {"status": response.get("status", 0), "totalPolicies": len(values), "policies": policies}
+        if response.get("status") != 200:
+            result["scenarios"][risk]["error"] = body.get("error") if isinstance(body, dict) else str(body or "")
+    return result
 
 
 def agent_control_coverage(report: dict) -> dict:
@@ -667,6 +692,14 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         if control.get('mcpTruncated'):
             lines.append("- MCP results reached the 100-agent cap; counts are a minimum, not tenant-wide totals.")
         lines.append("- Missing platform metadata is not proof of missing controls. Guardrails do not establish human-in-the-loop approval, and MCP counts do not establish privilege or an enforced allowlist. Source: [Defender risk indicators and recommendations](https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-risk-indicators-recommendations).")
+    what_if = report.get("agentCaWhatIf") or {}
+    if what_if:
+        lines.extend(["", "## Conditional Access What If (Simulation Only)", "", f"Agent service principal: `{what_if.get('agentServicePrincipalId')}`; resource app: `{what_if.get('resourceAppId')}`. No sign-in or policy change is performed."])
+        for risk, scenario in what_if.get("scenarios", {}).items():
+            policies = scenario.get("policies", [])
+            matched = ", ".join(f"{p.get('name')}: {'applies' if p.get('applies') else 'does not apply'} ({p.get('reason')}; {p.get('state')}; {','.join(p.get('grantControls') or [])})" for p in policies)
+            lines.append(f"- {risk}: HTTP {scenario.get('status', 0)}; {len(policies)} agent policy results. {matched or scenario.get('error') or 'No matching agent policies returned.'}")
+        lines.append("- Graph beta preview; the result is a simulated policy decision, not live traffic blocking. Source: [Microsoft Conditional Access What If](https://learn.microsoft.com/en-us/entra/identity/conditional-access/what-if-tool).")
     if audit.get("high_risk_agents"):
         lines.append("### Flagged High-Risk Agents")
         lines.append("")
@@ -728,6 +761,8 @@ def main() -> None:
     parser.add_argument("--html", help="Path to write executive HTML report (defaults to <out-stem>.html)")
     parser.add_argument("--compare", help="Optional path to an earlier JSON report to render a Before vs. After Delta table")
     parser.add_argument("--probe-otel", action="store_true", help="Also submit one synthetic UC-11 OTLP span to verify Defender/Sentinel/Purview sink routing")
+    parser.add_argument("--what-if-agent-id", help="Agent service-principal object ID for three read-only Conditional Access risk simulations (preview)")
+    parser.add_argument("--what-if-resource-app-id", default="00000003-0000-0000-c000-000000000000", help="Target resource application ID for --what-if-agent-id (default: Microsoft Graph)")
     parser.add_argument("--deploy-gaps", action="store_true", help="If UC-03/UC-06/UC-12/UC-14 templates are missing, deploy them non-disruptively (report-only/draft)")
     args = parser.parse_args()
 
@@ -807,6 +842,9 @@ def main() -> None:
     if report["UC-03_conditionalAccess"]["status"] == 200:
         ca_list = (report["UC-03_conditionalAccess"].get("body") or {}).get("value", [])
         report["agentCaCoverage"] = analyze_agent_ca_coverage(ca_list)
+    if args.what_if_agent_id:
+        policy_ids = {p.get("id") for p in report.get("agentCaCoverage", {}).get("policies", []) if p.get("id")}
+        report["agentCaWhatIf"] = agent_ca_what_if(args.what_if_agent_id, args.what_if_resource_app_id, h, policy_ids)
 
     if tenant_id != "unknown" and not os.environ.get("A365_SKIP_OTEL"):
         try:

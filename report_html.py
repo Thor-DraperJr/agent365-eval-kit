@@ -297,6 +297,15 @@ def render_html(
       </table>
     </section>"""
 
+    what_if = report.get("agentCaWhatIf") or {}
+    if what_if:
+        scenario_rows = []
+        for risk, scenario in what_if.get("scenarios", {}).items():
+            policies = scenario.get("policies", [])
+            detail = "; ".join(f"{p.get('name')}: {'applies' if p.get('applies') else 'does not apply'} ({p.get('reason')}; {p.get('state')})" for p in policies)
+            scenario_rows.append(f"<tr><td>{_esc(risk)}</td><td>{_esc(scenario.get('status', 0))}</td><td>{_esc(detail or scenario.get('error') or 'No matching agent policies returned.')}</td></tr>")
+        readiness_html += f"""<section class="sec"><div class="sec-head"><h2>Conditional Access What If</h2><span class="sec-meta">Simulation only; no sign-in or policy change</span></div><table><thead><tr><th>Agent risk</th><th>Graph HTTP</th><th>Agent policy decisions</th></tr></thead><tbody>{''.join(scenario_rows)}</tbody></table><div class="footnote">Graph beta preview. A simulated report-only block is not live traffic blocking.</div></section>"""
+
     # Defender AgentsInfo + LocalAgents + Hygiene + Top Alerts
     def_html = ""
     ai_plat = _body(report, "UC-04_agentsInfoPlatforms").get("results", [])

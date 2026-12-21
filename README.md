@@ -102,6 +102,10 @@ python3 deploy_baseline_policies.py --delete
 
 ---
 
+## Conditional Access What If
+
+Run `python3 eval_a365.py --what-if-agent-id <agent-service-principal-object-id>` to simulate none, medium and high agent risk against discovered agent Conditional Access policies. Add `--what-if-resource-app-id <app-id>` to target another resource; Microsoft Graph is the default. This uses Microsoft Graph beta preview and needs `Policy.Read.All` (or `Policy.Read.ConditionalAccess`). It does not sign in, change policies, or prove live blocking. Actual report-only sign-in results remain separate. See [Microsoft's What If tool](https://learn.microsoft.com/en-us/entra/identity/conditional-access/what-if-tool).
+
 ## Defender published-agent controls
 
 The report separately shows instruction coverage by platform and MCP-connected agents with known, explicitly empty, or unknown guardrail metadata. An absent field is not proof of an absent control; neither guardrails nor MCP counts prove a human approval gate. See [Microsoft risk indicators and recommendations](https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-risk-indicators-recommendations) and [the best-practices and PoV coverage matrix](docs/best-practices.md).
