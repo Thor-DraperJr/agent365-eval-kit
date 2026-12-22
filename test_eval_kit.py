@@ -80,6 +80,39 @@ class GraphAuthTests(unittest.TestCase):
         self.assertEqual(res["r2"]["status"], 200)
         sleep_mock.assert_called_once_with(1)
 
+    def test_graph_batch_retries_only_missing_reads_and_preserves_completed_items(self):
+        reqs = [
+            {"id": "read", "method": "GET", "url": "/agents/1"},
+            {"id": "done", "method": "GET", "url": "/agents/2"},
+            {"id": "write", "method": "POST", "url": "/agents/3/owners/$ref"},
+            {"id": "delete", "method": "DELETE", "url": "/agents/4"},
+        ]
+        responses = [
+            {"status": 200, "body": {"responses": [{"id": "done", "status": 200, "body": {"id": "2"}}]}},
+            {"status": 200, "body": {"responses": [{"id": "read", "status": 200, "body": {"id": "1"}}]}},
+        ]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep"):
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=2)
+        self.assertEqual([r["id"] for r in req_mock.call_args_list[1].args[3]["requests"]], ["read"])
+        self.assertEqual(res["done"], {"status": 200, "body": {"id": "2"}})
+        self.assertEqual(res["read"], {"status": 200, "body": {"id": "1"}})
+        self.assertEqual(res["write"], {"status": 0, "body": "Missing batch sub-response; unsafe to retry POST"})
+        self.assertEqual(res["delete"], {"status": 0, "body": "Missing batch sub-response; unsafe to retry DELETE"})
+
+    def test_graph_batch_ignores_unrecognized_responses_and_handles_missing_envelope(self):
+        reqs = [{"id": "read", "method": "GET", "url": "/agents/1"}]
+        malformed = [
+            {}, {"responses": None}, {"responses": {}}, {"responses": [None]},
+            {"responses": [{"id": "other", "status": 200}, {"id": "read", "status": "invalid"}]},
+        ]
+        for body in malformed:
+            with self.subTest(body=body), mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": body}) as req_mock, \
+                 mock.patch.object(graph_auth.time, "sleep"):
+                res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=2)
+            self.assertEqual(res, {"read": {"status": 0, "body": "Missing batch sub-response"}})
+            self.assertEqual(req_mock.call_count, 2)
+
     def test_graph_get_all_preserves_items_on_invalid_later_page(self):
         for invalid in ({"error": "unexpected"}, {"value": None}, ["unexpected"]):
             with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", side_effect=[

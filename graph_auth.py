@@ -218,7 +218,7 @@ def graph_batch(
     retries: int = 4,
     progress_cb=None,
 ) -> dict[str, dict]:
-    """Execute Microsoft Graph JSON $batch calls (20 sub-requests/POST) with per-item 429 retry."""
+    """Execute Graph $batch calls; retry throttled items and only retry missing GETs."""
     if not requests_list:
         return {}
     batch_url = f"https://graph.microsoft.com/{api_version}/$batch"
@@ -238,25 +238,46 @@ def graph_batch(
             retry_items: list[dict] = []
             req_by_id = {str(r["id"]): r for r in pending}
             max_wait = 0
-            for sub in res["body"].get("responses") or []:
+            responses = res["body"].get("responses")
+            if not isinstance(responses, list):
+                responses = []
+            seen_sub: set[str] = set()
+            for sub in responses:
+                if not isinstance(sub, dict):
+                    continue
                 sid = str(sub.get("id", ""))
-                st = int(sub.get("status") or 0)
-                if st in (429, 503, 504) and attempt < retries - 1 and sid in req_by_id:
+                if sid not in req_by_id or sid in seen_sub:
+                    continue
+                try:
+                    st = int(sub.get("status") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if st <= 0:
+                    continue
+                seen_sub.add(sid)
+                if st in (429, 503, 504) and attempt < retries - 1:
                     retry_items.append(req_by_id[sid])
-                    ra = (sub.get("headers") or {}).get("Retry-After") or (sub.get("headers") or {}).get("retry-after")
+                    sub_headers = sub.get("headers")
+                    if not isinstance(sub_headers, dict):
+                        sub_headers = {}
+                    ra = sub_headers.get("Retry-After") or sub_headers.get("retry-after")
                     try:
                         w = min(max(int(ra), 1), 15) if ra else min(2 ** attempt, 8)
-                    except ValueError:
+                    except (TypeError, ValueError):
                         w = min(2 ** attempt, 8)
                     max_wait = max(max_wait, w)
                 else:
                     out[sid] = {"status": st, "body": sub.get("body")}
             for sid, orig in req_by_id.items():
-                if sid not in out and orig not in retry_items:
-                    if attempt < retries - 1:
-                        retry_items.append(orig)
-                    else:
-                        out[sid] = {"status": 0, "body": "Missing batch sub-response"}
+                if sid in seen_sub:
+                    continue
+                if str(orig.get("method", "GET")).upper() != "GET":
+                    method = str(orig.get("method", "GET")).upper()
+                    out[sid] = {"status": 0, "body": f"Missing batch sub-response; unsafe to retry {method}"}
+                elif attempt < retries - 1:
+                    retry_items.append(orig)
+                else:
+                    out[sid] = {"status": 0, "body": "Missing batch sub-response"}
             if retry_items:
                 time.sleep(max_wait or min(2 ** attempt, 8))
             pending = retry_items
