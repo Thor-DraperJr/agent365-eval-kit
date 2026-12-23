@@ -242,7 +242,7 @@ def analyze_agent_ca_coverage(ca_policies: list[dict]) -> dict:
         agent_sps = ca_apps.get("includeAgentIdServicePrincipals") or []
         has_agent_risk = bool(cond.get("agentIdRiskLevels"))
         if agent_sps or has_agent_risk:
-            agent_policies.append({"displayName": p.get("displayName"), "state": p.get("state")})
+            agent_policies.append({"id": p.get("id"), "displayName": p.get("displayName"), "state": p.get("state")})
     enforced = sum(1 for x in agent_policies if x["state"] == "enabled")
     report_only = sum(1 for x in agent_policies if x["state"] == "enabledForReportingButNotEnforced")
     return {
@@ -253,6 +253,65 @@ def analyze_agent_ca_coverage(ca_policies: list[dict]) -> dict:
         "names": [x["displayName"] for x in agent_policies],
         "policies": agent_policies,
     }
+
+
+def agent_ca_what_if(agent_service_principal_id: str, resource_app_id: str, headers: dict, policy_ids: set[str]) -> dict:
+    """Simulate agent risk without signing in or changing any policy; beta Graph preview."""
+    result = {"agentServicePrincipalId": agent_service_principal_id, "resourceAppId": resource_app_id, "scenarios": {}}
+    for risk in ("none", "medium", "high"):
+        payload = {
+            "signInIdentity": {"@odata.type": "#microsoft.graph.agentSignIn", "agentServicePrincipalId": agent_service_principal_id},
+            "signInContext": {"@odata.type": "#microsoft.graph.applicationContext", "includeApplications": [resource_app_id]},
+            "signInConditions": {"agentIdRiskLevel": risk, "clientAppType": "all", "devicePlatform": "all"},
+            "appliedPoliciesOnly": False,
+        }
+        response = call("POST", "https://graph.microsoft.com/beta/identity/conditionalAccess/evaluate", headers, payload)
+        body = response.get("body")
+        values = body.get("value", []) if isinstance(body, dict) and isinstance(body.get("value"), list) else []
+        policies = []
+        for row in values:
+            if not isinstance(row, dict) or row.get("id") not in policy_ids:
+                continue
+            grants = row.get("grantControls") or {}
+            policies.append({"id": row.get("id"), "name": row.get("displayName"), "applies": row.get("policyApplies"), "reason": row.get("analysisReasons"), "state": row.get("state"), "grantControls": grants.get("builtInControls", [])})
+        result["scenarios"][risk] = {"status": response.get("status", 0), "totalPolicies": len(values), "policies": policies}
+        if response.get("status") != 200:
+            result["scenarios"][risk]["error"] = body.get("error") if isinstance(body, dict) else str(body or "")
+    return result
+
+
+def agent_control_coverage(report: dict) -> dict:
+    """Separate platform capability, empty collections, and unavailable guardrail metadata."""
+    def rows(key):
+        raw = report.get(key) or {}
+        if raw.get("status") != 200:
+            return raw.get("status", 0), []
+        body = raw.get("body")
+        return 200, body.get("results", []) if isinstance(body, dict) and isinstance(body.get("results"), list) else []
+
+    platform_status, platforms = rows("UC-04_agentsInfoInstructionCoverage")
+    mcp_status, agents = rows("UC-04_agentsInfoMcpCoverage")
+    result = {"instructionStatus": platform_status, "mcpStatus": mcp_status, "platforms": [], "agents": [], "mcpAgents": 0, "guardrailsUnknown": 0, "guardrailsEmpty": 0, "guardrailsPresent": 0, "mcpTruncated": len(agents) >= 100}
+    for row in platforms:
+        if not isinstance(row, dict):
+            continue
+        result["platforms"].append({"platform": row.get("Platform") or "Unknown", "published": int(row.get("Published") or 0), "withInstructions": int(row.get("WithInstructions") or 0), "missingInstructions": int(row.get("MissingInstructions") or 0), "entraBacked": int(row.get("WithEntra") or 0)})
+    for row in agents:
+        if not isinstance(row, dict):
+            continue
+        known = str(row.get("GuardrailsKnown", "")).lower() in ("1", "true")
+        count = row.get("GuardrailCount")
+        count = int(count) if isinstance(count, (int, str)) and str(count).isdigit() else None
+        item = {"name": row.get("Name") or row.get("AgentName") or row.get("AgentId") or "Unknown", "platform": row.get("Platform") or "Unknown", "mcpCount": int(row.get("MCPCount") or 0), "guardrailsKnown": known, "guardrailCount": count if known else None}
+        result["agents"].append(item)
+        result["mcpAgents"] += 1
+        if not known:
+            result["guardrailsUnknown"] += 1
+        elif count == 0:
+            result["guardrailsEmpty"] += 1
+        elif count is not None and count > 0:
+            result["guardrailsPresent"] += 1
+    return result
 
 
 def build_scorecard_rows(report: dict) -> list[tuple[str, str, str, str]]:
@@ -624,6 +683,23 @@ def render_markdown(tenant_id: str, run_at: str, report: dict, rows: list[tuple[
         f"4. **Agent Conditional Access coverage**: {ca_cov.get('agent_ca_policies', 0)} agent-scoped CA policies ({ca_cov.get('agent_ca_enforced', 0)} enforced, {ca_cov.get('agent_ca_report_only', 0)} report-only) out of {ca_cov.get('total_ca_policies', 0)} total",
         "",
     ]
+    control = report.get("agentControlCoverage") or {}
+    if control:
+        lines.extend(["", "## Published Agent Instructions and MCP Guardrails", "", f"Instruction coverage HTTP {control.get('instructionStatus', 0)}; MCP coverage HTTP {control.get('mcpStatus', 0)}."])
+        for item in control.get("platforms", []):
+            lines.append(f"- {item['platform']}: {item['withInstructions']}/{item['published']} published agents expose instructions; {item['missingInstructions']} empty; {item['entraBacked']} Entra-backed.")
+        lines.append(f"- MCP-connected published agents: {control.get('mcpAgents', 0)}; guardrails explicitly empty: {control.get('guardrailsEmpty', 0)}; reported: {control.get('guardrailsPresent', 0)}; unknown: {control.get('guardrailsUnknown', 0)}.")
+        if control.get('mcpTruncated'):
+            lines.append("- MCP results reached the 100-agent cap; counts are a minimum, not tenant-wide totals.")
+        lines.append("- Missing platform metadata is not proof of missing controls. Guardrails do not establish human-in-the-loop approval, and MCP counts do not establish privilege or an enforced allowlist. Source: [Defender risk indicators and recommendations](https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-risk-indicators-recommendations).")
+    what_if = report.get("agentCaWhatIf") or {}
+    if what_if:
+        lines.extend(["", "## Conditional Access What If (Simulation Only)", "", f"Agent service principal: `{what_if.get('agentServicePrincipalId')}`; resource app: `{what_if.get('resourceAppId')}`. No sign-in or policy change is performed."])
+        for risk, scenario in what_if.get("scenarios", {}).items():
+            policies = scenario.get("policies", [])
+            matched = ", ".join(f"{p.get('name')}: {'applies' if p.get('applies') else 'does not apply'} ({p.get('reason')}; {p.get('state')}; {','.join(p.get('grantControls') or [])})" for p in policies)
+            lines.append(f"- {risk}: HTTP {scenario.get('status', 0)}; {len(policies)} agent policy results. {matched or scenario.get('error') or 'No matching agent policies returned.'}")
+        lines.append("- Graph beta preview; the result is a simulated policy decision, not live traffic blocking. Source: [Microsoft Conditional Access What If](https://learn.microsoft.com/en-us/entra/identity/conditional-access/what-if-tool).")
     if audit.get("high_risk_agents"):
         lines.append("### Flagged High-Risk Agents")
         lines.append("")
@@ -685,6 +761,8 @@ def main() -> None:
     parser.add_argument("--html", help="Path to write executive HTML report (defaults to <out-stem>.html)")
     parser.add_argument("--compare", help="Optional path to an earlier JSON report to render a Before vs. After Delta table")
     parser.add_argument("--probe-otel", action="store_true", help="Also submit one synthetic UC-11 OTLP span to verify Defender/Sentinel/Purview sink routing")
+    parser.add_argument("--what-if-agent-id", help="Agent service-principal object ID for three read-only Conditional Access risk simulations (preview)")
+    parser.add_argument("--what-if-resource-app-id", default="00000003-0000-0000-c000-000000000000", help="Target resource application ID for --what-if-agent-id (default: Microsoft Graph)")
     parser.add_argument("--deploy-gaps", action="store_true", help="If UC-03/UC-06/UC-12/UC-14 templates are missing, deploy them non-disruptively (report-only/draft)")
     args = parser.parse_args()
 
@@ -704,6 +782,8 @@ def main() -> None:
         "UC-04_defenderHunting": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AlertInfo | where Timestamp > ago(30d) | summarize AlertCount=count() by Title, ServiceSource, Severity, Category | top 8 by AlertCount desc"}),
         "UC-04_agentsInfoPlatforms": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | summarize Agents=count(), WithEntraId=countif(isnotempty(EntraAgentID)), WithMcp=countif(isnotnull(McpServers) and tostring(McpServers) != '[]') by Platform | top 8 by Agents desc"}),
         "UC-04_agentsInfoRisks": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | mv-expand r = RiskIndicators | extend rj = parse_json(tostring(r)) | where isnotempty(tostring(rj['title'])) | summarize Count=count() by RiskTitle=tostring(rj['title']), Severity=tostring(rj['severity']), IsBlastRadius=tostring(rj['isBlastRadius']), IsExposure=tostring(rj['isExposure']) | top 10 by Count desc"}),
+        "UC-04_agentsInfoInstructionCoverage": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | where PublishedStatus =~ 'Published' | summarize Published=count(), WithInstructions=countif(isnotempty(Instructions)), MissingInstructions=countif(isempty(Instructions)), WithEntra=countif(isnotempty(EntraAgentID)) by Platform | order by Published desc"}),
+        "UC-04_agentsInfoMcpCoverage": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | where PublishedStatus =~ 'Published' | extend MCPCount=array_length(parse_json(tostring(column_ifexists('McpServers',dynamic([]))))), GuardrailsRaw=column_ifexists('Guardrails',dynamic(null)) | where MCPCount > 0 | extend GuardrailsKnown=isnotnull(GuardrailsRaw), GuardrailCount=array_length(parse_json(tostring(GuardrailsRaw))) | project Name=coalesce(column_ifexists('Name',''),column_ifexists('AgentName','')),Platform,AgentId,MCPCount,GuardrailsKnown,GuardrailCount | top 100 by MCPCount desc"}),
         "UC-04_agentsInfoNoInstructions": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | where PublishedStatus == 'Published' and isnotempty(EntraAgentID) and isempty(Instructions) | project Name, Platform, AgentId, EntraAgentID, PublishedStatus | top 25 by Name asc"}),
         "UC-04_agentsInfoEndpoints": call("POST", "https://graph.microsoft.com/v1.0/security/runHuntingQuery", h, {"Query": "AgentsInfo | summarize arg_max(Timestamp, *) by AgentId | where isnotempty(Endpoints) and tostring(Endpoints) != '[]' | project Name, Platform, AgentId, Endpoints | top 25 by Name asc"}),
         "UC-04_alertsV2": call("GET", "https://graph.microsoft.com/v1.0/security/alerts_v2?$top=5&$select=id,title,severity,status,serviceSource", h),
@@ -762,6 +842,9 @@ def main() -> None:
     if report["UC-03_conditionalAccess"]["status"] == 200:
         ca_list = (report["UC-03_conditionalAccess"].get("body") or {}).get("value", [])
         report["agentCaCoverage"] = analyze_agent_ca_coverage(ca_list)
+    if args.what_if_agent_id:
+        policy_ids = {p.get("id") for p in report.get("agentCaCoverage", {}).get("policies", []) if p.get("id")}
+        report["agentCaWhatIf"] = agent_ca_what_if(args.what_if_agent_id, args.what_if_resource_app_id, h, policy_ids)
 
     if tenant_id != "unknown" and not os.environ.get("A365_SKIP_OTEL"):
         try:
@@ -794,6 +877,7 @@ def main() -> None:
     if otel_url:
         report["UC-11_otelForwarder"] = call("GET", otel_url, {"Accept": "application/json"})
 
+    report["agentControlCoverage"] = agent_control_coverage(report)
     rows = build_scorecard_rows(report)
     report["scorecardRows"] = [list(r) for r in rows]
 

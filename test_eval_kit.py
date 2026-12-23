@@ -11,6 +11,7 @@ import bulk_assign_owners
 import deploy_baseline_policies
 import eval_a365
 import graph_auth
+import requests
 import otel_probe
 import pov_controls
 import report_html
@@ -79,6 +80,148 @@ class GraphAuthTests(unittest.TestCase):
         self.assertEqual(res["r1"]["status"], 200)
         self.assertEqual(res["r2"]["status"], 200)
         sleep_mock.assert_called_once_with(1)
+
+    def test_graph_batch_retries_only_missing_reads_and_preserves_completed_items(self):
+        reqs = [
+            {"id": "read", "method": "GET", "url": "/agents/1"},
+            {"id": "done", "method": "GET", "url": "/agents/2"},
+            {"id": "write", "method": "POST", "url": "/agents/3/owners/$ref"},
+            {"id": "delete", "method": "DELETE", "url": "/agents/4"},
+        ]
+        responses = [
+            {"status": 200, "body": {"responses": [{"id": "done", "status": 200, "body": {"id": "2"}}]}},
+            {"status": 200, "body": {"responses": [{"id": "read", "status": 200, "body": {"id": "1"}}]}},
+        ]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep"):
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=2)
+        self.assertEqual([r["id"] for r in req_mock.call_args_list[1].args[3]["requests"]], ["read"])
+        self.assertEqual(res["done"], {"status": 200, "body": {"id": "2"}})
+        self.assertEqual(res["read"], {"status": 200, "body": {"id": "1"}})
+        self.assertEqual(res["write"], {"status": 0, "body": "Missing batch sub-response; unsafe to retry POST"})
+        self.assertEqual(res["delete"], {"status": 0, "body": "Missing batch sub-response; unsafe to retry DELETE"})
+
+    def test_graph_batch_does_not_replay_writes_after_transport_errors(self):
+        reqs = [{"id": "write", "method": "POST", "url": "/agents/1/owners/$ref"}]
+        for failure in (requests.Timeout("request timed out"), _FakeResponse(503, {"error": "unavailable"}), _FakeResponse(504, {"error": "timeout"})):
+            with self.subTest(failure=failure), \
+                 mock.patch.object(graph_auth._SESSION, "request", side_effect=[failure, _FakeResponse(200, {"responses": [{"id": "write", "status": 204}]})]) as req_mock, \
+                 mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+                res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+            self.assertEqual(req_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+            self.assertEqual(res["write"]["status"], 0 if isinstance(failure, Exception) else failure.status_code)
+            self.assertIs(res["write"]["retry_safe"], False)
+
+    def test_graph_batch_subrequest_retries_explicit_mutation_throttle_only(self):
+        reqs = [{"id": "write", "method": "POST", "url": "/agents/1/owners/$ref"}]
+        for status in (503, 504):
+            with self.subTest(status=status), mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": {"responses": [{"id": "write", "status": status}]}}) as req_mock, \
+                 mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+                res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+            self.assertEqual(res["write"], {"status": status, "body": None, "retry_safe": False})
+            self.assertEqual(req_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+        responses = [{"status": 200, "body": {"responses": [{"id": "write", "status": 429, "headers": {"Retry-After": "1"}}]}},
+                     {"status": 200, "body": {"responses": [{"id": "write", "status": 204}]}}]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+        self.assertEqual(res["write"]["status"], 204)
+        self.assertEqual(req_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(1)
+
+    def test_graph_batch_read_transport_retries_preserve_safe_behavior(self):
+        reqs = [{"id": "read", "method": "GET", "url": "/agents/1"}]
+        responses = [_FakeResponse(503, {"error": "unavailable"}), _FakeResponse(200, {"responses": [{"id": "read", "status": 200}]})]
+        with mock.patch.object(graph_auth._SESSION, "request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+        self.assertEqual(req_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(1)
+        self.assertEqual(res["read"]["status"], 200)
+
+    def test_graph_batch_ignores_unrecognized_responses_and_handles_missing_envelope(self):
+        reqs = [{"id": "read", "method": "GET", "url": "/agents/1"}]
+        malformed = [
+            {}, {"responses": None}, {"responses": {}}, {"responses": [None]},
+            {"responses": [{"id": "other", "status": 200}, {"id": "read", "status": "invalid"}]},
+        ]
+        for body in malformed:
+            with self.subTest(body=body), mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": body}) as req_mock, \
+                 mock.patch.object(graph_auth.time, "sleep"):
+                res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=2)
+            self.assertEqual(res, {"read": {"status": 0, "body": "Missing batch sub-response"}})
+            self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_preserves_items_on_invalid_later_page(self):
+        for invalid in ({"error": "unexpected"}, {"value": None}, ["unexpected"]):
+            with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", side_effect=[
+                {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": "https://graph.microsoft.com/page2"}},
+                {"status": 200, "body": invalid},
+            ]) as req_mock:
+                res = graph_auth.graph_get_all("https://graph.microsoft.com/page1", {}, max_pages=3)
+            self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True, "last_error_status": 200}})
+            self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_preserves_initial_invalid_shape(self):
+        for invalid in ({"error": "unexpected"}, {"value": None}, ["unexpected"]):
+            with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": invalid}):
+                self.assertEqual(graph_auth.graph_get_all("https://graph.microsoft.com/page1", {}), {"status": 200, "body": invalid})
+
+    def test_graph_get_all_detects_repeated_next_link_without_extra_request(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        responses = [
+            {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}},
+            {"status": 200, "body": {"value": [{"id": "a2"}], "@odata.nextLink": url}},
+        ]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=responses) as req_mock:
+            res = graph_auth.graph_get_all(url, {}, max_pages=10)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}, {"id": "a2"}], "truncated": True}})
+        self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_keeps_page_cap_and_later_http_error(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        first = {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}}
+        with mock.patch.object(graph_auth, "graph_request", return_value=first) as req_mock:
+            res = graph_auth.graph_get_all(url, {}, max_pages=1)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True}})
+        self.assertEqual(req_mock.call_count, 1)
+        with mock.patch.object(graph_auth, "graph_request", side_effect=[first, {"status": 403, "body": {"error": "forbidden"}}]):
+            res = graph_auth.graph_get_all(url, {}, max_pages=3)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True, "last_error_status": 403}})
+
+    def test_graph_get_all_rejects_non_string_next_link_without_extra_request(self):
+        url = "https://graph.microsoft.com/page1"
+        with mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": ["bad"]}}) as req_mock:
+            res = graph_auth.graph_get_all(url, {}, max_pages=3)
+        self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}], "truncated": True, "last_error_status": 200}})
+        self.assertEqual(req_mock.call_count, 1)
+
+    def test_graph_get_all_rejects_falsy_non_string_links_after_successful_pages(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        for invalid in ([], {}, False, 0):
+            with self.subTest(invalid=invalid), mock.patch.object(graph_auth, "graph_request", side_effect=[
+                {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}},
+                {"status": 200, "body": {"value": [{"id": "a2"}], "@odata.nextLink": invalid}},
+            ]) as req_mock:
+                res = graph_auth.graph_get_all(url, {}, max_pages=10)
+            self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}, {"id": "a2"}], "truncated": True, "last_error_status": 200}})
+            self.assertEqual(req_mock.call_count, 2)
+
+    def test_graph_get_all_returns_complete_collections_without_truncation(self):
+        url = "https://graph.microsoft.com/page1"
+        next_url = "https://graph.microsoft.com/page2"
+        for final_link in ({}, {"@odata.nextLink": None}):
+            with self.subTest(final_link=final_link), mock.patch.object(graph_auth, "graph_request", side_effect=[
+                {"status": 200, "body": {"value": [{"id": "a1"}], "@odata.nextLink": next_url}},
+                {"status": 200, "body": {"value": [], **final_link}},
+            ]):
+                res = graph_auth.graph_get_all(url, {}, max_pages=10)
+            self.assertEqual(res, {"status": 200, "body": {"value": [{"id": "a1"}]}})
 
     def test_classify_origin_maps_platforms(self):
         self.assertEqual(graph_auth.classify_origin({"displayName": "HR Copilot Studio Bot"}), "Copilot Studio")
@@ -180,6 +323,58 @@ class BulkAssignOwnersTests(unittest.TestCase):
 
 
 class EvalA365Tests(unittest.TestCase):
+    def test_defender_published_agent_and_mcp_control_coverage(self):
+        report = {
+            "UC-04_agentsInfoInstructionCoverage": {"status": 200, "body": {"results": [{"Platform": "Other", "Published": 12, "WithInstructions": 9, "MissingInstructions": 3, "WithEntra": 1}]}},
+            "UC-04_agentsInfoMcpCoverage": {"status": 200, "body": {"results": [{"Name": "A", "Platform": "Copilot Studio", "MCPCount": 1, "GuardrailsKnown": 0, "GuardrailCount": {}}, {"Name": "B", "MCPCount": 2, "GuardrailsKnown": 1, "GuardrailCount": 0}, {"Name": "C", "MCPCount": 1, "GuardrailsKnown": True, "GuardrailCount": 3}]}},
+        }
+        coverage = eval_a365.agent_control_coverage(report)
+        self.assertEqual((coverage['mcpAgents'], coverage['guardrailsUnknown'], coverage['guardrailsEmpty'], coverage['guardrailsPresent']), (3, 1, 1, 1))
+        self.assertEqual(coverage['platforms'][0]['missingInstructions'], 3)
+        self.assertFalse(coverage['mcpTruncated'])
+        report['UC-04_agentsInfoMcpCoverage']['body']['results'] = [dict(report['UC-04_agentsInfoMcpCoverage']['body']['results'][0]) for _ in range(100)]
+        capped = eval_a365.agent_control_coverage(report)
+        self.assertTrue(capped['mcpTruncated'])
+        report['UC-04_agentsInfoMcpCoverage']['body']['results'] = [dict(report['UC-04_agentsInfoMcpCoverage']['body']['results'][0]) for _ in range(3)]
+        self.assertIsNone(coverage['agents'][0]['guardrailCount'])
+        self.assertEqual(coverage['agents'][1]['guardrailCount'], 0)
+        report['agentControlCoverage'] = coverage
+        html = report_html.render_html('tenant', 'now', report, [], {})
+        self.assertIn('Published Agent Instructions and MCP Guardrails', html)
+        self.assertIn('human-in-the-loop', html)
+        self.assertIn('Unknown', html)
+        markdown = eval_a365.render_markdown('tenant', 'now', report, [])
+        self.assertIn('guardrails explicitly empty: 1', markdown)
+        self.assertIn('unknown: 1', markdown)
+        report['UC-04_agentsInfoMcpCoverage'] = {'status': 403, 'body': {}}
+        self.assertEqual(eval_a365.agent_control_coverage(report)['mcpStatus'], 403)
+
+    def test_agent_ca_what_if_simulates_risks_without_policy_writes(self):
+        calls = []
+        def fake_call(method, url, headers, body):
+            calls.append((method, url, body))
+            risk = body['signInConditions']['agentIdRiskLevel']
+            if risk == 'medium':
+                return {'status': 403, 'body': {'error': {'code': 'Authorization_RequestDenied'}}}
+            return {'status': 200, 'body': {'value': [
+                {'id': 'ca', 'displayName': 'Agent policy', 'policyApplies': risk == 'high', 'analysisReasons': 'notSet' if risk == 'high' else 'agentIdRisk', 'state': 'enabledForReportingButNotEnforced', 'grantControls': {'builtInControls': ['block']}},
+                {'id': 'other', 'displayName': 'Unrelated', 'policyApplies': True},
+            ]}}
+        with mock.patch.object(eval_a365, 'call', side_effect=fake_call):
+            result = eval_a365.agent_ca_what_if('agent-sp', 'resource-app', {}, {'ca'})
+        self.assertEqual([c[2]['signInConditions']['agentIdRiskLevel'] for c in calls], ['none', 'medium', 'high'])
+        for method, url, body in calls:
+            self.assertEqual((method, url), ('POST', 'https://graph.microsoft.com/beta/identity/conditionalAccess/evaluate'))
+            self.assertEqual(body['signInIdentity'], {'@odata.type': '#microsoft.graph.agentSignIn', 'agentServicePrincipalId': 'agent-sp'})
+            self.assertEqual(body['signInContext']['includeApplications'], ['resource-app'])
+        self.assertFalse(result['scenarios']['none']['policies'][0]['applies'])
+        self.assertTrue(result['scenarios']['high']['policies'][0]['applies'])
+        self.assertEqual(result['scenarios']['medium']['status'], 403)
+        self.assertEqual(len(result['scenarios']['high']['policies']), 1)
+        report = {'agentCaWhatIf': result}
+        self.assertIn('Conditional Access What If', eval_a365.render_markdown('tenant', 'now', report, []))
+        self.assertIn('Conditional Access What If', report_html.render_html('tenant', 'now', report, [], {}))
+
     def test_analyze_agent_ca_coverage(self):
         policies = [
             {

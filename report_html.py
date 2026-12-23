@@ -297,6 +297,15 @@ def render_html(
       </table>
     </section>"""
 
+    what_if = report.get("agentCaWhatIf") or {}
+    if what_if:
+        scenario_rows = []
+        for risk, scenario in what_if.get("scenarios", {}).items():
+            policies = scenario.get("policies", [])
+            detail = "; ".join(f"{p.get('name')}: {'applies' if p.get('applies') else 'does not apply'} ({p.get('reason')}; {p.get('state')})" for p in policies)
+            scenario_rows.append(f"<tr><td>{_esc(risk)}</td><td>{_esc(scenario.get('status', 0))}</td><td>{_esc(detail or scenario.get('error') or 'No matching agent policies returned.')}</td></tr>")
+        readiness_html += f"""<section class="sec"><div class="sec-head"><h2>Conditional Access What If</h2><span class="sec-meta">Simulation only; no sign-in or policy change</span></div><table><thead><tr><th>Agent risk</th><th>Graph HTTP</th><th>Agent policy decisions</th></tr></thead><tbody>{''.join(scenario_rows)}</tbody></table><div class="footnote">Graph beta preview. A simulated report-only block is not live traffic blocking.</div></section>"""
+
     # Defender AgentsInfo + LocalAgents + Hygiene + Top Alerts
     def_html = ""
     ai_plat = _body(report, "UC-04_agentsInfoPlatforms").get("results", [])
@@ -368,6 +377,21 @@ def render_html(
             <h3>Top Defender Alerts (30 Days)</h3>
             <table><thead><tr><th>Alert Title</th><th style="width:100px;">Severity</th><th style="width:160px;">Category</th><th class="num-col" style="width:80px;">Count</th></tr></thead><tbody>{alert_rows or '<tr><td colspan="4" class="muted">No alerts in 30d</td></tr>'}</tbody></table>
           </div>
+        </section>"""
+
+    # Defender published-agent and MCP guardrail coverage; null does not mean empty.
+    control = report.get("agentControlCoverage") or {}
+    if control:
+        platform_rows = "".join(f"<tr><td>{_esc(p['platform'])}</td><td>{_esc(p['published'])}</td><td>{_esc(p['withInstructions'])}</td><td>{_esc(p['missingInstructions'])}</td><td>{_esc(p['entraBacked'])}</td></tr>" for p in control.get("platforms", []))
+        mcp_rows = "".join(f"<tr><td>{_esc(a['name'])}</td><td>{_esc(a['platform'])}</td><td>{_esc(a['mcpCount'])}</td><td>{_esc(a['guardrailCount'] if a['guardrailsKnown'] else 'Unknown')}</td></tr>" for a in control.get("agents", []))
+        def_html += f"""
+        <section class="sec"><div class="sec-head"><h2>Published Agent Instructions and MCP Guardrails</h2><span class="sec-meta">Defender AgentsInfo; review evidence, not automatic control proof</span></div>
+          <p>Instruction query HTTP {_esc(control.get('instructionStatus', 0))}; MCP query HTTP {_esc(control.get('mcpStatus', 0))}. Empty or unavailable platform metadata is not proof that a control is absent.</p>
+          <table><thead><tr><th>Platform</th><th>Published</th><th>With instructions</th><th>Empty instructions</th><th>Entra-backed</th></tr></thead><tbody>{platform_rows or '<tr><td colspan="5">No rows collected</td></tr>'}</tbody></table>
+          <p>MCP-connected published agents: {_esc(control.get('mcpAgents', 0))}; explicitly empty guardrails: {_esc(control.get('guardrailsEmpty', 0))}; reported guardrails: {_esc(control.get('guardrailsPresent', 0))}; unknown: {_esc(control.get('guardrailsUnknown', 0))}.</p>
+          {'<p>MCP results reached the 100-agent cap; counts are a minimum, not tenant-wide totals.</p>' if control.get('mcpTruncated') else ''}
+          <table><thead><tr><th>Agent</th><th>Platform</th><th>MCP servers</th><th>Guardrails</th></tr></thead><tbody>{mcp_rows or '<tr><td colspan="4">No MCP-connected published agents returned; this is not tenant-wide absence.</td></tr>'}</tbody></table>
+          <p>Review MCP allowlists for indirect prompt injection and human-in-the-loop control for privileged write actions. Guardrail metadata is not proof of either control. <a href='https://learn.microsoft.com/en-us/defender-xdr/security-for-ai/ai-agent-risk-indicators-recommendations'>Microsoft Defender risk indicators and recommendations</a>.</p>
         </section>"""
 
     # Full scorecard table grouped by the 4 documented Microsoft Agent 365 pillars
