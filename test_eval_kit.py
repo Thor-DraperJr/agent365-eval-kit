@@ -11,6 +11,7 @@ import bulk_assign_owners
 import deploy_baseline_policies
 import eval_a365
 import graph_auth
+import requests
 import otel_probe
 import pov_controls
 import report_html
@@ -99,6 +100,46 @@ class GraphAuthTests(unittest.TestCase):
         self.assertEqual(res["read"], {"status": 200, "body": {"id": "1"}})
         self.assertEqual(res["write"], {"status": 0, "body": "Missing batch sub-response; unsafe to retry POST"})
         self.assertEqual(res["delete"], {"status": 0, "body": "Missing batch sub-response; unsafe to retry DELETE"})
+
+    def test_graph_batch_does_not_replay_writes_after_transport_errors(self):
+        reqs = [{"id": "write", "method": "POST", "url": "/agents/1/owners/$ref"}]
+        for failure in (requests.Timeout("request timed out"), _FakeResponse(503, {"error": "unavailable"}), _FakeResponse(504, {"error": "timeout"})):
+            with self.subTest(failure=failure), \
+                 mock.patch.object(graph_auth._SESSION, "request", side_effect=[failure, _FakeResponse(200, {"responses": [{"id": "write", "status": 204}]})]) as req_mock, \
+                 mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+                res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+            self.assertEqual(req_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+            self.assertEqual(res["write"]["status"], 0 if isinstance(failure, Exception) else failure.status_code)
+            self.assertIs(res["write"]["retry_safe"], False)
+
+    def test_graph_batch_subrequest_retries_explicit_mutation_throttle_only(self):
+        reqs = [{"id": "write", "method": "POST", "url": "/agents/1/owners/$ref"}]
+        for status in (503, 504):
+            with self.subTest(status=status), mock.patch.object(graph_auth, "graph_request", return_value={"status": 200, "body": {"responses": [{"id": "write", "status": status}]}}) as req_mock, \
+                 mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+                res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+            self.assertEqual(res["write"], {"status": status, "body": None, "retry_safe": False})
+            self.assertEqual(req_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+        responses = [{"status": 200, "body": {"responses": [{"id": "write", "status": 429, "headers": {"Retry-After": "1"}}]}},
+                     {"status": 200, "body": {"responses": [{"id": "write", "status": 204}]}}]
+        with mock.patch.object(graph_auth, "graph_request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+        self.assertEqual(res["write"]["status"], 204)
+        self.assertEqual(req_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(1)
+
+    def test_graph_batch_read_transport_retries_preserve_safe_behavior(self):
+        reqs = [{"id": "read", "method": "GET", "url": "/agents/1"}]
+        responses = [_FakeResponse(503, {"error": "unavailable"}), _FakeResponse(200, {"responses": [{"id": "read", "status": 200}]})]
+        with mock.patch.object(graph_auth._SESSION, "request", side_effect=responses) as req_mock, \
+             mock.patch.object(graph_auth.time, "sleep") as sleep_mock:
+            res = graph_auth.graph_batch(reqs, {}, max_workers=1, retries=3)
+        self.assertEqual(req_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(1)
+        self.assertEqual(res["read"]["status"], 200)
 
     def test_graph_batch_ignores_unrecognized_responses_and_handles_missing_envelope(self):
         reqs = [{"id": "read", "method": "GET", "url": "/agents/1"}]

@@ -146,7 +146,7 @@ Default Microsoft 365 Admin Center and Defender overview cards only summarize ag
 | `pov_controls.py` | Active sandbox verification with automatic cleanup (`UC-02` sponsor check, `UC-06` kill-switch, `UC-11`/`UC-16` tagged OTel trace). |
 | `graph_auth.py` | Shared RS256 X.509 `client_assertion` token helper and Graph pagination/retry wrapper. |
 
-Graph batches retry missing read responses only; missing mutation responses return an explicit error so a retry cannot duplicate a write. Read back the target before retrying that mutation yourself.
+Graph batches retry missing read responses only; missing mutation responses return an explicit error so a retry cannot duplicate a write. Transport errors and HTTP 503/504 for mutations are not replayed; ambiguous outcomes return `retry_safe: false`. Read back the target before retrying that mutation yourself. Explicit per-item HTTP 429 remains retryable.
 
 ---
 

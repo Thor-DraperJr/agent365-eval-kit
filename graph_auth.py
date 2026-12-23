@@ -218,7 +218,7 @@ def graph_batch(
     retries: int = 4,
     progress_cb=None,
 ) -> dict[str, dict]:
-    """Execute Graph $batch calls; retry throttled items and only retry missing GETs."""
+    """Execute Graph $batch calls; retry reads and explicit per-item 429s, never ambiguous writes."""
     if not requests_list:
         return {}
     batch_url = f"https://graph.microsoft.com/{api_version}/$batch"
@@ -230,10 +230,16 @@ def graph_batch(
         for attempt in range(retries):
             if not pending:
                 break
-            res = graph_request("POST", batch_url, headers, {"requests": pending}, timeout=timeout, retries=retries)
+            res = graph_request("POST", batch_url, headers, {"requests": pending}, timeout=timeout,
+                                retries=retries if all(str(r.get("method", "GET")).upper() == "GET" for r in pending) else 1)
+            # A batch transport failure can hide completed subrequests; never replay a write envelope.
             if res["status"] != 200 or not isinstance(res.get("body"), dict):
                 for item in pending:
-                    out[str(item["id"])] = {"status": int(res.get("status") or 0), "body": res.get("body")}
+                    sid = str(item["id"])
+                    status = int(res.get("status") or 0)
+                    out[sid] = {"status": status, "body": res.get("body")}
+                    if str(item.get("method", "GET")).upper() != "GET" and (status == 0 or status >= 500):
+                        out[sid]["retry_safe"] = False
                 break
             retry_items: list[dict] = []
             req_by_id = {str(r["id"]): r for r in pending}
@@ -255,7 +261,9 @@ def graph_batch(
                 if st <= 0:
                     continue
                 seen_sub.add(sid)
-                if st in (429, 503, 504) and attempt < retries - 1:
+                if st in (503, 504) and str(req_by_id[sid].get("method", "GET")).upper() != "GET":
+                    out[sid] = {"status": st, "body": sub.get("body"), "retry_safe": False}
+                elif st in (429, 503, 504) and attempt < retries - 1:
                     retry_items.append(req_by_id[sid])
                     sub_headers = sub.get("headers")
                     if not isinstance(sub_headers, dict):
